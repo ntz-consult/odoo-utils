@@ -17,12 +17,20 @@ The shared layout is:
 ```text
 .odoo/config.toml    committed project and target configuration
 .odoo/secrets.env    ignored credentials
-.odoo/worktree.toml  ignored explicit worktree database and ports
+.odoo/worktree.toml  ignored machine overrides (in a worktree with its own .odoo: its database and ports)
 .odoo/dump.sql       ignored odoo-fresh source
 .odoo/odoo.conf      ignored generated server configuration
 ```
 
-Create a linked-worktree runtime with explicit ports:
+On Solomon, worktrees share the main `.odoo` and get a private pool allocation.
+Worktree creation allocates it with
+`odoo-worktree-ports assign PROJECT --root PATH --db DATABASE`. The allocation is
+stored as `odoo-worktree.toml` in that worktree's private Git metadata, never
+through the shared `.odoo` symlink. `odoo-url` only reads; `odoo-run` and `odoo-test`
+repair a missing allocation before they start. Report `odoo-url` to the user, never a
+localhost link.
+
+Create a runtime with explicit ports for a worktree with its own `.odoo` directory:
 
 ```bash
 odoo-init-env --worktree --db REPO_BRANCH --http-port 8201 --test-range-start 10000

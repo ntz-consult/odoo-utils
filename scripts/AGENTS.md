@@ -20,7 +20,7 @@ shared runtime from `.odoo/`:
 ```text
 .odoo/config.toml    committed runtime, targets, tags, and policies
 .odoo/secrets.env    ignored database passwords and target API keys
-.odoo/worktree.toml  optional ignored explicit database and port overrides
+.odoo/worktree.toml  optional ignored machine overrides (not shared-worktree ports)
 .odoo/dump.sql       ignored source used by odoo-fresh
 .odoo/odoo.conf      ignored generated Odoo server configuration
 ```
@@ -33,11 +33,23 @@ owner holds the port. `odoo-test` records each test pair under
 to another executable to override the command, or to `none` in test suites that
 must not consult host sockets. Without the command nothing is recorded.
 
-Run `odoo-init-env` to create a new runtime. A linked worktree must receive an
-explicit allocation:
+Run `odoo-init-env` to create a new runtime.
+
+On Solomon, every development worktree uses its project's worktree port pool.
+Sharing `.odoo` never permits sharing the main port. Shared-runtime allocations
+are stored in private Git worktree metadata as `odoo-worktree.toml`. Worktree
+creation allocates the slot with
+`odoo-worktree-ports assign PROJECT --root PATH --db DATABASE`. Read-only
+commands (`odoo-url`, `odoo-direct`, `odoo-lint`) never allocate; `odoo-run` and
+`odoo-test` repair a missing allocation before they start.
+Use `odoo-url` for user test links, `http://solomon:<assigned-port>`.
+Localhost and loopback URLs are internal tool addresses only.
+
+A linked worktree with its own `.odoo` directory must receive an explicit
+allocation:
 
 ```bash
-odoo-init-env --worktree --db REPO_BRANCH --http-port 8201 --test-range-start 9700
+odoo-init-env --worktree --db REPO_BRANCH --http-port 8201 --test-range-start 10000
 ```
 
 With a port register (below) `--http-port` and `--test-range-start` are optional:
@@ -51,8 +63,12 @@ The command symlinks `secrets.env` from the primary checkout. It records the
 worktree database and ports in `.odoo/worktree.toml`; configuration never merges
 from a parent repository.
 
-When a worktree is finished, remove all of it: folder, database, filestore and
-branch. Nothing of a finished worktree may remain.
+When a worktree is finished, remove all of it: stop its server and release its
+port, drop its database, delete only its filestore link, delete the folder, Git
+metadata, cache config and log, then delete the merged branch. Nothing of a
+finished worktree may remain.
+
+`odoo-worktree-remove` (shim in `~/.local/share/odoo/bin`) runs `scripts/worktree_remove.sh`. For a shared `.odoo` worktree it stops only the server using `~/.cache/odoo-utils/conf/<folder>.conf`, releases `odoo-<database>` through `port-tool`, and deletes that cache config and the worktree's logs.
 
 ```bash
 odoo-worktree-remove --dry-run ../repo-feature   # show the plan
@@ -63,8 +79,9 @@ It refuses the primary checkout, a database equal to the primary checkout's, and
 uncommitted changes or commits that are in no other branch or remote ref (unless
 `--force`, which discards that work). An optional hook (`--hook`,
 `$ODOO_WORKTREE_REMOVE_HOOK`, or the pool's `remove_hook` in the port register)
-runs afterwards, e.g. to regenerate a proxy configuration. Ports are never
-reserved, so the worktree's ports are free as soon as it is gone.
+runs afterwards, e.g. to regenerate a proxy configuration. The script does not
+release `port-tool` reservations or delete the cache config and log; do those by
+hand.
 
 ## Model access
 
@@ -119,7 +136,9 @@ to `odoo.conf` as `gevent_port`. When a register exists:
 - `odoo-init-env --worktree` allocates the first slot that no checkout claims and
   nothing listens on, and writes `worktree.toml` under the port lock
   (`~/.cache/odoo-utils/ports.lock`, override `ODOO_PORTS_LOCK`), so two worktrees
-  can never be given the same port.
+  can never be given the same port. For a worktree that shares `.odoo`,
+  `odoo-worktree-ports assign` does this instead and writes `odoo-worktree.toml`
+  in that worktree's Git metadata.
 
 A linked worktree (`git worktree add`) with its own `.odoo` directory has its own
 `worktree.toml` or it does not run. Its committed `config.toml` carries the primary
@@ -127,19 +146,23 @@ checkout's ports, so `odoo-run`, `odoo-test` and `odoo-init-env` (without
 `--worktree`) refuse that worktree without `[ports] http` in its `worktree.toml`,
 and name the fix: `odoo-init-env --worktree --db NAME`. That worktree claims only
 its own `worktree.toml` ports. The primary checkout keeps its fixed ports.
+For a shared `.odoo` worktree the `ports.py guard` error names the exact
+`odoo-worktree-ports assign PROJECT --root PATH --db DATABASE` command instead.
 
 A worktree whose `.odoo` is a symlink to the primary checkout's `.odoo` uses that
-folder and the primary ports. Its database name comes from the directory name
-(`ibcorr-ticket-00017` uses `ibcorr_ticket_00017`). The generated `odoo.conf` for
-that database is written under `~/.cache/odoo-utils/conf/`, so starting the worktree
-does not rewrite the primary `odoo.conf`. `odoo-init-env --worktree` sets up this
-link for the `ibcorr` project. `PROJECT_RULES.md` in a new worktree is a symlink to
-the primary checkout's file.
+folder for configuration and secrets, but never the primary ports. Its own pool
+ports live in `<primary>/.git/worktrees/<folder>/odoo-worktree.toml`. Its database
+name comes from the directory name (`ibcorr-ticket-00017` uses
+`ibcorr_ticket_00017`). The generated `odoo.conf` for that database is written
+under `~/.cache/odoo-utils/conf/`, so starting the worktree does not rewrite the
+primary `odoo.conf`. `odoo-init-env --worktree` sets up this link for the `ibcorr`
+project; it does not allocate the ports. `PROJECT_RULES.md` in a new worktree is a
+symlink to the primary checkout's file.
 
 ```bash
 ports.py show                      # pools, clashes, configs outside their pool
 ports.py allocate PROJECT --root . # first free worktree slot (preview only)
-ports.py assign PROJECT --root . --db NAME   # allocate and write worktree.toml, locked
+ports.py assign PROJECT --root . --db NAME   # allocate and write worktree.toml (shared .odoo: odoo-worktree.toml), locked
 ports.py guard --root .            # may this linked worktree run? (exit 1 if not)
 ports.py check PROJECT --root . --http 8201
 ```
