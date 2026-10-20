@@ -164,15 +164,29 @@ def shared_worktree_database(root: Path) -> str | None:
     return database
 
 
+def worktree_allocation_path(root: Path) -> Path:
+    """Keep shared-.odoo allocations in Git's private worktree metadata, never in the primary."""
+    if uses_shared_odoo(root):
+        path = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--path-format=absolute",
+             "--git-path", "odoo-worktree.toml"], text=True).strip()
+        return Path(path)
+    return root / ".odoo" / "worktree.toml"
+
+
 def apply_shared_worktree_database(config: dict[str, Any], root: Path) -> dict[str, Any]:
     """Select the worktree's own database when .odoo is the primary folder."""
     database = shared_worktree_database(root)
     if not database:
         return config
-    merged = deep_merge(config, {"database": {"name": database}})
+    merged = deep_merge(config, load_toml(worktree_allocation_path(root), required=False))
+    merged = deep_merge(merged, {"database": {"name": database}})
     local = (merged.get("targets") or {}).get("local")
     if isinstance(local, dict):
         local["database"] = database
+        port = (merged.get("ports") or {}).get("http")
+        if isinstance(port, int):
+            local["url"] = f"http://127.0.0.1:{port}"
     return merged
 
 

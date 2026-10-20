@@ -41,12 +41,12 @@ ports: the committed config.toml carries the primary's ports, so that worktree c
 and uses only the ports in its own worktree.toml. The primary checkout keeps its fixed
 ports.
 
-A linked worktree whose .odoo is a symlink to the primary checkout's .odoo uses that
-one folder and the primary ports. Its PostgreSQL database name comes from the folder
-name (ibcorr-ticket-00017 uses ibcorr_ticket_00017). It has no worktree.toml of its own.
+A linked worktree whose .odoo is a symlink to the primary checkout's .odoo shares
+runtime inputs, but has private pool ports in its Git worktree metadata's
+odoo-worktree.toml. Its database name comes from the folder name.
 
-Ports are never reserved: a worktree's ports are free as soon as its folder (with
-its .odoo configuration) is gone and nothing listens on them.
+This allocator records configuration claims, not listener reservations. The global
+run/test wrappers reserve actual listeners through the central port-tool register.
 """
 
 from __future__ import annotations
@@ -240,12 +240,12 @@ def checkout_ports(root: Path, gevent_offset: int = 500) -> tuple[str, set[int]]
     A linked worktree claims only its own worktree.toml ports: its config.toml is a copy
     of the primary's, so anything else in it is not this worktree's to claim.
     """
-    config = _merge(_load_toml(root / ".odoo" / "config.toml"), _load_toml(root / ".odoo" / "worktree.toml"))
-    project = str((config.get("project") or {}).get("name") or root.name)
+    merged = _merge(_load_toml(root / ".odoo" / "config.toml"), _load_toml(root / ".odoo" / "worktree.toml"))
+    project = str((merged.get("project") or {}).get("name") or root.name)
     if is_linked_worktree(root):
-        values = _load_toml(root / ".odoo" / "worktree.toml").get("ports") or {}
+        values = _load_toml(config.worktree_allocation_path(root)).get("ports") or {}
     else:
-        values = config.get("ports") or {}
+        values = merged.get("ports") or {}
     ports = set()
     http = values.get("http")
     if isinstance(http, int):
@@ -378,6 +378,8 @@ def check(register: Register, project: str, root: Path, http: int, gevent: int |
     problems = []
     if http not in pool.http_ports():
         problems.append(f"http port {http} is outside {project}'s pool ({pool.describe()})")
+    if is_linked_worktree(root) and http == pool.main:
+        problems.append(f"linked worktree {root} must use its worktree pool, not main port {http}")
     if gevent is not None and gevent != http + register.gevent_offset:
         problems.append(f"gevent port {gevent} must be http + {register.gevent_offset} = "
                         f"{http + register.gevent_offset}")
@@ -389,16 +391,12 @@ def check(register: Register, project: str, root: Path, http: int, gevent: int |
                             % (test[0], test[1], project, pool.describe()))
     owners = claims(register, [root]) if owners is None else owners
     me = root.resolve()
-    shared_primary = None
-    if config.uses_shared_odoo(root):
-        primary = primary_checkout(root)
-        shared_primary = primary.resolve() if primary is not None else None
     mine = {http} | ({gevent} if gevent else set())
     if test is not None:
         mine |= set(range(test[0], test[1] + 1))
     for port in sorted(mine):
         others = [str(owner) for owner, other in owners.get(port, ())
-                  if owner != me and owner.resolve() != shared_primary
+                  if owner != me
                   and legitimate(register, port, other)]
         if others:
             problems.append(f"port {port} is also assigned to {', '.join(others)}")
@@ -438,13 +436,12 @@ def worktree_problems(root: Path, gevent_offset: int = 500) -> list[str]:
     if not is_linked_worktree(root):
         return []
     if config.uses_shared_odoo(root):
-        if config.shared_worktree_database(root):
-            return []
-        return [f"linked worktree {root} points .odoo at the primary checkout, but its folder "
-                "name does not name a private database"]
-    values = _load_toml(root / ".odoo" / "worktree.toml").get("ports") or {}
+        if not config.shared_worktree_database(root):
+            return [f"linked worktree {root} points .odoo at the primary checkout, but its folder "
+                    "name does not name a private database"]
+    values = _load_toml(config.worktree_allocation_path(root)).get("ports") or {}
     if not isinstance(values.get("http"), int):
-        return [f"linked worktree {root} has no ports of its own (.odoo/worktree.toml has no "
+        return [f"linked worktree {root} has no ports of its own ({config.worktree_allocation_path(root)} has no "
                 "[ports] http); it must not use the primary checkout's ports"]
     primary = primary_checkout(root)
     if primary is None:
@@ -517,7 +514,8 @@ def assign(register: Register | None, project: str, root: Path, database: str,
     """
     if not database:
         raise PortError("a database name is required")
-    if (root / ".odoo").is_symlink():
+    shared = config.uses_shared_odoo(root)
+    if (root / ".odoo").is_symlink() and not shared:
         raise PortError(
             f"{root} .odoo is a symlink to {(root / '.odoo').resolve()}. "
             "Refusing to write worktree.toml through it."
@@ -525,8 +523,16 @@ def assign(register: Register | None, project: str, root: Path, database: str,
     if not is_linked_worktree(root):
         raise PortError(f"{root} is the primary checkout; its ports are fixed in config.toml. "
                         "Only a linked worktree (git worktree add) gets an allocation")
+    if shared and database != config.shared_worktree_database(root):
+        raise PortError("database must match the shared worktree's derived database name")
     gevent_offset = register.gevent_offset if register else 500
     with ports_lock(environ):
+        path = config.worktree_allocation_path(root)
+        existing = _load_toml(path)
+        previous_http = (existing.get("ports") or {}).get("http")
+        if register is not None and http is None and isinstance(previous_http, int):
+            # Reuse a valid assignment on retries instead of selecting a different free slot.
+            http = previous_http
         owners = claims(register or default_register(environ), [root, *git_worktree_roots(root)])
         if register is not None:
             if http is None:
@@ -547,9 +553,14 @@ def assign(register: Register | None, project: str, root: Path, database: str,
             others = [str(owner) for owner, _ in owners.get(port, ()) if owner != me]
             if others:
                 raise PortError(f"port {port} is also assigned to {', '.join(others)}")
-        path = root / ".odoo" / "worktree.toml"
         path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write(path, worktree_text(database, ports, root / ".odoo" / "data"))
+        data_dir = root / ".odoo" / "data"
+        if shared:
+            inherited = config.load_merged_config(root / ".odoo/config.toml", root / ".odoo/worktree.toml")
+            data_dir = Path((inherited.get("odoo") or {}).get("data_dir") or data_dir).expanduser()
+        text = worktree_text(database, ports, data_dir)
+        if not path.is_file() or path.read_text() != text:
+            _atomic_write(path, text)
     return ports
 
 
@@ -617,8 +628,16 @@ def _cmd_guard(args) -> int:
     for problem in problems:
         print(f"Error: {problem}.", file=sys.stderr)
     if problems:
-        print("Fix: run 'odoo-init-env --worktree --db NAME' in this worktree to allocate its "
-              "own ports from the project's pool.", file=sys.stderr)
+        root = Path(args.root)
+        database = config.shared_worktree_database(root) if config.uses_shared_odoo(root) else None
+        primary = primary_checkout(root)
+        if database and primary is not None:
+            print(f"Fix: run 'odoo-worktree-ports assign {primary.resolve().name} --root {root} "
+                  f"--db {database}' to allocate its own ports from the project's pool.",
+                  file=sys.stderr)
+        else:
+            print("Fix: run 'odoo-init-env --worktree --db NAME' in this worktree to allocate its "
+                  "own ports from the project's pool.", file=sys.stderr)
         return 1
     return 0
 

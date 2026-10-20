@@ -29,7 +29,9 @@ class WorktreeRemoveTests(unittest.TestCase):
         fake.mkdir()
         (fake / "dropdb").write_text('#!/bin/sh\necho "dropdb $* pw=${PGPASSWORD:+set}" >> "$FAKE_LOG"\n')
         (fake / "pgrep").write_text(
-            '#!/bin/sh\nif [ -f "$FAKE_PIDFILE" ]; then cat "$FAKE_PIDFILE"; rm -f "$FAKE_PIDFILE"; exit 0; fi\nexit 1\n')
+            '#!/bin/sh\necho "pgrep $*" >> "$FAKE_LOG"\n'
+            'if [ -f "$FAKE_PIDFILE" ]; then cat "$FAKE_PIDFILE"; rm -f "$FAKE_PIDFILE"; exit 0; fi\nexit 1\n')
+        (fake / "port-tool").write_text('#!/bin/sh\necho "port-tool $*" >> "$FAKE_LOG"\n')
         for tool in fake.iterdir():
             tool.chmod(0o755)
         self.register = self.base / "ports.toml"
@@ -39,6 +41,7 @@ class WorktreeRemoveTests(unittest.TestCase):
             % self.base)
         self.env = dict(os.environ, PATH=f"{fake}:{os.environ['PATH']}", FAKE_LOG=str(self.log),
                         FAKE_PIDFILE=str(self.base / "pids"), ODOO_PORTS_REGISTER=str(self.register),
+                        ODOO_PORTS_LOCK=str(self.base / "ports.lock"), XDG_CACHE_HOME=str(self.base / "cache"),
                         GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
@@ -81,7 +84,8 @@ class WorktreeRemoveTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("demo_feature (dropped)", done.stdout)
         self.assertTrue(self.wt.exists())
-        self.assertEqual(self.calls(), "")
+        self.assertNotIn("dropdb", self.calls())
+        self.assertNotIn("port-tool", self.calls())
 
     def test_removes_folder_database_branch_and_runs_hook(self):
         (self.base / "pids").write_text("999999\n")
@@ -115,7 +119,7 @@ class WorktreeRemoveTests(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn("uncommitted", done.stdout)
         self.assertTrue(self.wt.exists())
-        self.assertEqual(self.calls(), "")
+        self.assertNotIn("dropdb", self.calls())
 
     def test_refuses_unpushed_commits_unless_forced(self):
         (self.wt / "work.py").write_text("x = 1\n")
@@ -222,6 +226,53 @@ class WorktreeRemoveTests(unittest.TestCase):
         self.assertEqual((main_fs / "ab" / "logo").read_text(), "main logo")
         self.assertTrue((main_fs.parent / "demo_feature" / "keep").exists())
 
+    def shared_worktree(self):
+        """A worktree whose .odoo links to the primary folder, with a pool allocation."""
+        wt = self.base / "demo-shared"
+        self.git("-C", str(self.main), "worktree", "add", "-q", "-b", "shared", str(wt))
+        self.git("-C", str(wt), "update-index", "--skip-worktree", ".odoo/config.toml")
+        import shutil
+        shutil.rmtree(wt / ".odoo")
+        (wt / ".odoo").symlink_to(self.main / ".odoo")
+        exclude = self.main / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("/.odoo\n")
+        register = ports.load_register(self.register, required=True)
+        allocated = ports.assign(register, "demo", wt, "demo_shared",
+                                 environ={"ODOO_PORTS_LOCK": str(self.base / "ports.lock")})
+        conf = self.base / "cache" / "odoo-utils" / "conf" / "demo-shared.conf"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("[options]\n")
+        (self.main / ".odoo" / "demo_shared.log").write_text("log\n")
+        (self.main / ".odoo" / "demo.log").write_text("main log\n")
+        (self.main / ".odoo" / "odoo.conf").write_text("[options]\nmain\n")
+        return wt, allocated, conf
+
+    def test_shared_worktree_removal_never_targets_the_main_server(self):
+        wt, allocated, conf = self.shared_worktree()
+        done = self.remove("--yes", str(wt))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        calls = self.calls()
+        self.assertIn(f"pgrep -f -- -c {conf}", calls)
+        self.assertNotIn(str(self.main / ".odoo" / "odoo.conf"), calls)
+        self.assertIn("dropdb --if-exists --force demo_shared", calls)
+        self.assertEqual((self.main / ".odoo" / "odoo.conf").read_text(), "[options]\nmain\n")
+        self.assertEqual((self.main / ".odoo" / "demo.log").read_text(), "main log\n")
+        self.assertTrue((self.main / ".odoo" / "config.toml").is_file())
+
+    def test_shared_worktree_removal_releases_ports_and_deletes_its_files(self):
+        wt, allocated, conf = self.shared_worktree()
+        done = self.remove("--yes", str(wt))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(
+            f"port-tool release {allocated['http']} {allocated['gevent']} --owner odoo-demo_shared",
+            self.calls(),
+        )
+        self.assertFalse(conf.exists())
+        self.assertFalse((self.main / ".odoo" / "demo_shared.log").exists())
+        self.assertFalse(wt.exists())
+        allocation = self.main / ".git" / "worktrees" / "demo-shared" / "odoo-worktree.toml"
+        self.assertFalse(allocation.exists())
 
 if __name__ == "__main__":
     unittest.main()

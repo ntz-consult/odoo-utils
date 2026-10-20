@@ -85,7 +85,20 @@ if [[ "$UNPUSHED" != 0 ]]; then
     PROBLEMS+=("$UNPUSHED commit(s) on ${BRANCH:-HEAD} not in any other branch or remote")
 fi
 
+GEVENT="$(read_key "$CONFIG" ports.gevent)"
+if [[ -z "$GEVENT" && -n "$HTTP" ]]; then
+    GEVENT="$(python3 "$SCRIPT_DIR/ports.py" gevent "$PROJECT" --http "$HTTP" 2>/dev/null || true)"
+fi
+# A worktree whose .odoo links to the primary folder runs from its own generated file under
+# ~/.cache (common.sh); $ROOT/.odoo/odoo.conf would be the primary checkout's file.
+SHARED=false
 CONF="$ROOT/.odoo/odoo.conf"
+LOGS=()
+if [[ -L "$ROOT/.odoo" ]]; then
+    SHARED=true
+    CONF="${XDG_CACHE_HOME:-$HOME/.cache}/odoo-utils/conf/$(basename "$ROOT").conf"
+    [[ -n "$DB" ]] && LOGS=("$MAIN/.odoo/$DB.log" "$MAIN/.odoo/${DB}_test.log")
+fi
 PIDS="$(pgrep -f -- "-c $CONF" || true)"
 
 echo "Worktree removal plan"
@@ -93,6 +106,10 @@ echo "  Worktree:  $ROOT (primary: $MAIN)"
 echo "  Branch:    ${BRANCH:-detached} (deleted)"
 echo "  Database:  ${DB:-none} (dropped)"
 echo "  Filestore: $DATA_DIR/filestore/${DB:-?}"
+echo "  Ports:     ${HTTP:-none}${GEVENT:+ $GEVENT} (reservation odoo-${DB:-?} released)"
+if [[ "$SHARED" == true ]]; then
+    echo "  Files:     $CONF and its log in $MAIN/.odoo (deleted); the shared .odoo stays"
+fi
 if [[ -n "$PIDS" ]]; then
     echo "  Odoo:      running, pid(s) $(echo $PIDS) will be stopped"
 else
@@ -168,6 +185,15 @@ git -C "$MAIN" worktree prune
 if [[ -n "$BRANCH" ]]; then
     # Without --force every commit of the branch was checked to be in another ref.
     git -C "$MAIN" branch -D "$BRANCH" >/dev/null && echo "Deleted branch $BRANCH"
+fi
+
+PORT_TOOL="${ODOO_PORT_TOOL:-port-tool}"
+if [[ -n "$DB" && -n "$HTTP" && "$PORT_TOOL" != none ]] && command -v "$PORT_TOOL" >/dev/null 2>&1; then
+    echo "Releasing ports $HTTP${GEVENT:+ $GEVENT} held by odoo-$DB"
+    "$PORT_TOOL" release "$HTTP" ${GEVENT:+"$GEVENT"} --owner "odoo-$DB" || true
+fi
+if [[ "$SHARED" == true ]]; then
+    rm -f -- "$CONF" "${LOGS[@]}"
 fi
 
 if [[ -n "$HOOK" ]]; then

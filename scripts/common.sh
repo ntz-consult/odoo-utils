@@ -55,7 +55,20 @@ odoo_load_env() {
     # The TOML is portable and committed. The optional worktree file contains
     # explicit local database and port overrides. Credentials stay ignored.
     # The checkout path lets a worktree that symlinks .odoo select its own database.
-    eval "$(python3 "$loader" shell "$ODOO_CONFIG_FILE" "$ODOO_WORKTREE_FILE" "$resolved_root")"
+    local runtime_exports
+    runtime_exports="$(python3 "$loader" shell "$ODOO_CONFIG_FILE" "$ODOO_WORKTREE_FILE" "$resolved_root")" || return 1
+    eval "$runtime_exports"
+    # Sharing runtime inputs never means sharing the main server's port. Allocation
+    # is idempotent and protected by the pool lock; it does not start or reserve a server.
+    # Read-only commands (ODOO_RUNTIME_MODE=project: odoo-url, odoo-direct, odoo-lint) never
+    # allocate; they report a missing allocation through the pool guard instead.
+    if [[ "${ODOO_SHARED_DATABASE:-}" == 1 && "${ODOO_RUNTIME_MODE:-local}" != project \
+          && "$PROJECT_NAME" != aprza && "$PROJECT_NAME" != aprgsh ]]; then
+        python3 "$(dirname "$loader")/ports.py" assign "$PROJECT_NAME" \
+            --root "$resolved_root" --db "$DB_NAME" >/dev/null || return 1
+        runtime_exports="$(python3 "$loader" shell "$ODOO_CONFIG_FILE" "$ODOO_WORKTREE_FILE" "$resolved_root")" || return 1
+        eval "$runtime_exports"
+    fi
     if [[ -f "$ODOO_SECRETS_FILE" ]]; then
         set -a
         # shellcheck disable=SC1090
@@ -273,6 +286,11 @@ odoo_bootstrap() {
         project) odoo_load_env false ;;
         remote) odoo_load_env true ;;
         local) odoo_load_env true
+            case "$PROJECT_NAME" in
+                aprza|aprgsh)
+                    echo "Error: $PROJECT_NAME is remote-only on Solomon; use its named Odoo.sh staging or upgrade target." >&2
+                    return 1 ;;
+            esac
             # Box: dev databases live in the local PostgreSQL 18 (localhost:5432).
             if [[ "${DB_PORT:-5432}" == 5432 && "${DB_HOST:-localhost}" =~ ^(localhost|127\.0\.0\.1)$ && -x /workspace/Work/sys-admin/odoo/pg-local.sh ]]; then
                 /workspace/Work/sys-admin/odoo/pg-local.sh start >/dev/null || return 1

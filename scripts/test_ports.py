@@ -506,15 +506,21 @@ class LinkedWorktreeTests(PortsBase):
                               capture_output=True, text=True, env=self.env)
         self.assertEqual(done.returncode, 1)
         self.assertIn("odoo-init-env --worktree --db NAME", done.stderr)
+        shared = self.shared("alpha-shared")
+        done = subprocess.run([sys.executable, str(SCRIPTS / "ports.py"), "guard", "--root", str(shared)],
+                              capture_output=True, text=True, env=self.env)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("odoo-worktree-ports assign alpha", done.stderr)
+        self.assertIn("--db alpha_shared", done.stderr)
         done = subprocess.run([sys.executable, str(SCRIPTS / "ports.py"), "guard", "--root", str(self.primary)],
                               capture_output=True, text=True, env=self.env)
         self.assertEqual(done.returncode, 0, done.stderr)
 
-    def test_shared_odoo_uses_the_primary_ports_and_its_own_database(self):
+    def shared(self, name="alpha-wt"):
         import config
         import shutil
 
-        wt = self.linked("alpha-wt")
+        wt = self.linked(name)
         subprocess.run(
             ["git", "-C", str(wt), "update-index", "--skip-worktree", ".odoo/config.toml"],
             check=True,
@@ -522,18 +528,37 @@ class LinkedWorktreeTests(PortsBase):
         )
         shutil.rmtree(wt / ".odoo")
         (wt / ".odoo").symlink_to(self.primary / ".odoo")
-
         self.assertTrue(config.uses_shared_odoo(wt))
+        return wt
+
+    def test_shared_odoo_cannot_start_on_inherited_primary_ports(self):
+        import config
+        wt = self.shared()
         self.assertEqual(config.shared_worktree_database(wt), "alpha_wt")
-        self.assertEqual(ports.worktree_problems(wt), [])
+        self.assertTrue(ports.worktree_problems(wt))
         self.assertEqual(ports.checkout_ports(wt)[1], set())
         problems = ports.check(self.register, "alpha", wt, 8096, 8596, (9096, 9197))
-        self.assertEqual(problems, [])
-        with self.assertRaisesRegex(ports.PortError, "symlink"):
-            ports.assign(
-                None, "alpha", wt, "alpha_wt", http=8201, test_start=10000,
-                environ={"ODOO_PORTS_LOCK": str(self.lock), "ODOO_PORTS_WORK_ROOT": str(self.work)},
-            )
+        self.assertTrue(problems)
+
+    def test_shared_odoo_gets_stable_private_pool_ports_without_changing_primary(self):
+        import config
+        wt = self.shared()
+        primary_config = (self.primary / ".odoo/config.toml").read_bytes()
+        env = {"ODOO_PORTS_LOCK": str(self.lock)}
+        first = ports.assign(self.register, "alpha", wt, "alpha_wt", environ=env)
+        self.assertEqual(first["http"], 8201)
+        self.assertEqual(ports.assign(self.register, "alpha", wt, "alpha_wt", environ=env), first)
+        self.assertFalse((self.primary / ".odoo/worktree.toml").exists())
+        self.assertEqual((self.primary / ".odoo/config.toml").read_bytes(), primary_config)
+        resolved = config.apply_shared_worktree_database(
+            config.load_merged_config(wt / ".odoo/config.toml"), wt)
+        self.assertEqual(resolved["database"]["name"], "alpha_wt")
+        self.assertEqual(resolved["ports"]["http"], 8201)
+        self.assertEqual(ports.worktree_problems(wt), [])
+        self.assertIn(8201, ports.checkout_ports(wt)[1])
+        self.assertNotIn(8096, ports.checkout_ports(wt)[1])
+        second = self.shared("alpha-next")
+        self.assertEqual(ports.assign(self.register, "alpha", second, "alpha_next", environ=env)["http"], 8202)
 
     def test_shared_odoo_without_a_database_name_is_refused(self):
         import shutil
@@ -548,6 +573,35 @@ class LinkedWorktreeTests(PortsBase):
         (wt / ".odoo").symlink_to(self.primary / ".odoo")
         problems = ports.worktree_problems(wt)
         self.assertTrue(any("does not name a private database" in problem for problem in problems), problems)
+
+    def test_url_only_reads_and_names_the_fix_when_a_shared_worktree_has_no_ports(self):
+        import config
+        wt = self.shared()
+        env = dict(self.env, ODOO_PORTS_REGISTER=str(self.register_path),
+                   ODOO_PORTS_LOCK=str(self.lock), ODOO_PORT_TOOL="none")
+        done = subprocess.run(
+            ["bash", str(SCRIPTS / "url.sh")], cwd=wt,
+            env=env, text=True, capture_output=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("odoo-worktree-ports assign", done.stderr)
+        self.assertFalse(config.worktree_allocation_path(wt).exists())
+
+    def test_url_prints_the_solomon_link_of_an_allocated_shared_worktree(self):
+        import config
+        wt = self.shared()
+        env = dict(self.env, ODOO_PORTS_REGISTER=str(self.register_path),
+                   ODOO_PORTS_LOCK=str(self.lock), ODOO_PORT_TOOL="none")
+        ports.assign(self.register, "alpha", wt, "alpha_wt", environ={"ODOO_PORTS_LOCK": str(self.lock)})
+        allocation = config.worktree_allocation_path(wt)
+        before = allocation.read_bytes()
+        for _ in range(2):
+            done = subprocess.run(
+                ["bash", str(SCRIPTS / "url.sh")], cwd=wt,
+                env=env, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stdout.splitlines()[0], "http://solomon:8201")
+        self.assertEqual(allocation.read_bytes(), before)
+        self.assertEqual(ports.checkout_ports(self.primary)[1] & {8096}, {8096})
 
 
 if __name__ == "__main__":
