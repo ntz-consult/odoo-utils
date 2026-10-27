@@ -16,7 +16,7 @@ The shared layout is:
 
 ```text
 .odoo/config.toml    committed project and target configuration
-.odoo/secrets.env    ignored credentials
+.odoo/secrets.env    ignored credentials (remote keys may come from an access service instead)
 .odoo/worktree.toml  ignored machine overrides (in a worktree with its own .odoo: its database and ports)
 .odoo/dump.sql       ignored odoo-fresh source
 .odoo/odoo.conf      ignored generated server configuration
@@ -52,3 +52,8 @@ odoo_sh_refresh.py --config CONFIG.toml              # full run
 The config names the SSH source, the target database and checkout, the lock, the state
 folder and the project SQL (see the docstring). A run never triggers an Odoo.sh backup,
 never starts an Odoo server. At the swap it stops the live Odoo of the checkout, if one is running, and does not restart it.
+
+For a worktree that shares `.odoo`, the target database must match the private
+database resolved by `odoo-fresh`, not the main checkout's database. Point `conf`
+at that worktree's generated configuration. Keep its refresh status and data-source
+stamp outside the shared `.odoo` directory so the main checkout's stamp stays accurate.

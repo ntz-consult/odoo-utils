@@ -49,6 +49,10 @@ is for runs Gerhard asks for.
     count_tables = ["account_move", "sale_order"]  # 'table|where' counts only matching rows
     neutralize_sql = "~/Work/sys-admin/bin/ropeworx-neutralize.sql"
 
+With --zip PATH the backup comes from a zip downloaded from Odoo.sh (dump.sql and filestore/)
+instead of SSH; its time is read from the file name, the age limits do not apply and its
+filestore is always copied. Use it only when Gerhard asks (with --manual by day).
+
 Steps: lock -> preflight -> download (dump.sql) -> stop Odoo -> odoo-fresh -> neutralise
 -> row counts -> filestore -> data-source stamp -> after-hooks.
 
@@ -62,15 +66,22 @@ import argparse
 import configparser
 import datetime as dt
 import fcntl
+import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
 import tomllib
+import zipfile
 from pathlib import Path
+
+_runtime_spec = importlib.util.spec_from_file_location('odoo_refresh_runtime', Path(__file__).with_name('config.py'))
+runtime_config = importlib.util.module_from_spec(_runtime_spec)
+_runtime_spec.loader.exec_module(runtime_config)
 
 SAST = dt.timezone(dt.timedelta(hours=2))
 SSH_OPTIONS = ["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-o", "LogLevel=ERROR"]
@@ -146,6 +157,8 @@ def check_config(config):
 
 
 class Refresh:
+    zip = None  # --zip backup file; None means the SSH source
+
     def __init__(self, config, args):
         self.args = args
         self.started = now()
@@ -202,6 +215,7 @@ class Refresh:
         self.neutralize_sql = path(rules["neutralize_sql"])
         self.gz = self.state / "prod.sql.gz"
         self.dump = self.checkout / ".odoo" / "dump.sql"
+        self.zip = path(self.args.zip) if getattr(self.args, "zip", None) else None
 
     # ---- status ------------------------------------------------------------------------
 
@@ -281,15 +295,14 @@ class Refresh:
         return core[:1] + paths
 
     def project_database(self):
-        """The database odoo-fresh will drop: database.name of .odoo/config.toml, or of worktree.toml."""
-        name = None
-        for name_file in ("config.toml", "worktree.toml"):
-            try:
-                data = tomllib.loads((self.checkout / ".odoo" / name_file).read_text())
-            except FileNotFoundError:
-                continue
-            name = data.get("database", {}).get("name", name)
-        return name
+        """Use the same private-worktree resolution as odoo-fresh."""
+        try:
+            config = runtime_config.load_merged_config(
+                self.checkout / '.odoo/config.toml', self.checkout / '.odoo/worktree.toml')
+            config = runtime_config.apply_shared_worktree_database(config, self.checkout)
+            return config.get('database', {}).get('name')
+        except runtime_config.ConfigError as exc:
+            raise Failed('config', str(exc)) from exc
 
     def counts(self):
         """Row counts per table. An entry 'table|where' counts only the rows matching the condition."""
@@ -310,9 +323,11 @@ class Refresh:
         project = self.project_database()
         if project != self.db:
             raise Failed("preflight", "odoo-fresh would drop %r, but the target is %r" % (project, self.db))
-        backup, size = self.remote_backup()
+        backup, size = self.zip_backup() if self.zip else self.remote_backup()
         age = now() - backup
-        if age < self.min_age:
+        if self.zip:
+            pass  # a finished download Gerhard chose: no age limits
+        elif age < self.min_age:
             raise Failed("preflight", "newest backup is %s old; still being written" % age)
         if age > self.max_age:
             # Odoo.sh stopped writing dailies, or the source moved: never let this pass as a quiet skip.
@@ -329,23 +344,31 @@ class Refresh:
         log("live %s: %s connection(s); Odoo %s" % (
             self.db, self.connections(), "running" if self.odoo_running() else "not running"))
 
+    def zip_backup(self):
+        """Backup time (UTC, from Odoo.sh's file name <db>_YYYY-MM-DD_HHMMSS_...) and dump size of --zip."""
+        match = re.search(r"_(\d{4}-\d{2}-\d{2})_(\d{6})_", self.zip.name)
+        if not match:
+            raise Failed("preflight", "no backup time in the zip name %s" % self.zip.name)
+        with zipfile.ZipFile(self.zip) as archive:
+            try:
+                size = archive.getinfo("dump.sql").file_size
+            except KeyError:
+                raise Failed("preflight", "%s has no dump.sql" % self.zip.name)
+        moment = dt.datetime.strptime(" ".join(match.groups()), "%Y-%m-%d %H%M%S")
+        return moment.replace(tzinfo=dt.timezone.utc), size
+
     def download(self):
-        """Fetch the gzipped dump into state_dir, check it, and unpack it to .odoo/dump.sql (mode 600)."""
+        """Fetch the gzipped dump into state_dir, check it, and unpack it to .odoo/dump.sql (mode 600).
+        With --zip, unpack dump.sql from the zip instead."""
         self.step("download")
-        part = self.state / "prod.sql.gz.part"
-        self.rsync("%s:%s" % (self.ssh_target, self.dump_remote), str(part), "download", extra=["--partial"])
-        if part.stat().st_size != self.backup_size:
-            raise Failed("download", "size %d, expected %d" % (part.stat().st_size, self.backup_size))
-        run(["gzip", "-t", str(part)], "download")
-        os.chmod(part, 0o600)
-        os.replace(part, self.gz)
         sql_part = self.dump.with_suffix(".sql.part")
-        with open(sql_part, "wb") as handle:
-            os.chmod(sql_part, 0o600)
-            done = subprocess.run(["gunzip", "-c", str(self.gz)], stdout=handle)
-        if done.returncode:
-            sql_part.unlink(missing_ok=True)
-            raise Failed("download", "gunzip exited %d" % done.returncode)
+        if self.zip:
+            with zipfile.ZipFile(self.zip) as archive, archive.open("dump.sql") as source, \
+                    open(sql_part, "wb") as handle:
+                os.chmod(sql_part, 0o600)
+                shutil.copyfileobj(source, handle, 1024 * 1024)
+        else:
+            self.fetch_gz(sql_part)
         with open(sql_part, errors="replace") as handle:
             uses_vector = any("public.vector(" in line for line in handle)
         if uses_vector and not self.psql("select 1 from pg_extension where extname = 'vector'", "template1"):
@@ -354,6 +377,21 @@ class Refresh:
                                      "odoo-fresh (as odoo, not superuser) would drop them")
         os.replace(sql_part, self.dump)
         log("dump written to %s (%.0f MB)" % (self.dump, self.dump.stat().st_size / 1024 ** 2))
+
+    def fetch_gz(self, sql_part):
+        part = self.state / "prod.sql.gz.part"
+        self.rsync("%s:%s" % (self.ssh_target, self.dump_remote), str(part), "download", extra=["--partial"])
+        if part.stat().st_size != self.backup_size:
+            raise Failed("download", "size %d, expected %d" % (part.stat().st_size, self.backup_size))
+        run(["gzip", "-t", str(part)], "download")
+        os.chmod(part, 0o600)
+        os.replace(part, self.gz)
+        with open(sql_part, "wb") as handle:
+            os.chmod(sql_part, 0o600)
+            done = subprocess.run(["gunzip", "-c", str(self.gz)], stdout=handle)
+        if done.returncode:
+            sql_part.unlink(missing_ok=True)
+            raise Failed("download", "gunzip exited %d" % done.returncode)
 
     def stop(self):
         self.step("stop")
@@ -457,11 +495,11 @@ print('report.url verified: ' + params.get_param('report.url'))
         self.step("filestore")
         today = dt.datetime.now(SAST)
         last = self.status.get("filestore_copied")
-        forced = getattr(self.args, "with_filestore", False)
+        forced = getattr(self.args, "with_filestore", False) or bool(self.zip)
         if not (forced or self.filestore_opt_in):
             log("filestore skipped (not opted in; use --with-filestore or run.filestore = true)")
             return
-        if not self.filestore_remote:
+        if not self.zip and not self.filestore_remote:
             raise Failed("filestore", "filestore opted in but [source] filestore is not set")
         stale = not last or today.date() - dt.date.fromisoformat(last) >= self.filestore_max_age
         if not (forced or today.strftime("%a") in self.days or stale):
@@ -472,18 +510,33 @@ print('report.url verified: ' + params.get_param('report.url'))
             log("filestore skipped (%s is a link to a shared filestore; never copy into it)" % target)
             return
         target.mkdir(parents=True, exist_ok=True)
-        self.rsync("%s:%s/" % (self.ssh_target, self.filestore_remote), "%s/" % target, "filestore",
-                   extra=["--delete"])
+        if self.zip:
+            self.filestore_from_zip(target)
+        else:
+            self.rsync("%s:%s/" % (self.ssh_target, self.filestore_remote), "%s/" % target, "filestore",
+                       extra=["--delete"])
         self.status["filestore_copied"] = today.strftime("%Y-%m-%d")
-        log("filestore copied from Odoo.sh")
+        log("filestore copied from %s" % (self.zip.name if self.zip else "Odoo.sh"))
+
+    def filestore_from_zip(self, target):
+        """Unpack filestore/ from --zip next to the state, then mirror it into target (--delete)."""
+        part = self.state / "filestore.part"
+        shutil.rmtree(part, ignore_errors=True)
+        with zipfile.ZipFile(self.zip) as archive:
+            members = [name for name in archive.namelist() if name.startswith("filestore/")]
+            archive.extractall(part, members)
+        try:
+            run(["rsync", "-a", "--delete", "%s/" % (part / "filestore"), "%s/" % target], "filestore")
+        finally:
+            shutil.rmtree(part, ignore_errors=True)
 
     def stamp_source(self):
         self.step("stamp")
         copied = self.status.get("filestore_copied", "unknown")
         self.status.update(restored_backup_utc=self.status["backup_utc"])
         self.data_source.write_text(
-            "production backup %s (Odoo.sh daily), restored %s\nfilestore: copied %s\n" % (
-                self.status["backup_utc"], stamp(), copied))
+            "production backup %s (%s), restored %s\nfilestore: copied %s\n" % (
+                self.status["backup_utc"], self.zip.name if self.zip else "Odoo.sh daily", stamp(), copied))
 
     def stamp_failed(self):
         """The database was replaced but the run failed: say so where people look, Odoo stays stopped."""
@@ -562,6 +615,7 @@ def main():
     parser.add_argument("--force", action="store_true", help="restore even if this backup is already restored")
     parser.add_argument("--check", action="store_true",
                         help="preflight only: config, lock, backup and disk; change nothing")
+    parser.add_argument("--zip", help="restore this Odoo.sh backup zip (dump.sql + filestore/) instead of SSH")
     parser.add_argument("--manual", action="store_true",
                         help="allow a real run outside the night window; only when Gerhard asks for it")
     args = parser.parse_args()

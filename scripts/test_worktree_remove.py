@@ -166,65 +166,82 @@ class WorktreeRemoveTests(unittest.TestCase):
         self.assertNotIn("hook-ran", self.calls())
 
     def share_main_filestore(self):
-        """Link the worktree's filestore to the primary one, as filestore_link.sh does."""
+        """Give the worktree its own hard-linked filestore folder, as filestore_link.sh does."""
         main_data = self.main / ".odoo" / "data"
         with open(self.main / ".odoo" / "config.toml", "a") as fh:
             fh.write('\n[odoo]\ndata_dir = "%s"\n' % main_data)
         with open(self.wt / ".odoo" / "worktree.toml", "a") as fh:
             fh.write('\n[odoo]\ndata_dir = "%s"\n' % (self.wt / ".odoo" / "data"))
         (self.wt / ".odoo" / "data" / "filestore" / "demo_feature").rmdir()
-        done = subprocess.run(["bash", str(SCRIPTS / "filestore_link.sh"), str(self.wt)],
-                              capture_output=True, text=True, env=self.env)
-        self.assertEqual(done.returncode, 0, done.stderr)
         main_fs = main_data / "filestore" / "demo"
         (main_fs / "ab").mkdir(parents=True, exist_ok=True)
         (main_fs / "ab" / "logo").write_text("main logo")
-        link = self.wt / ".odoo" / "data" / "filestore" / "demo_feature"
-        self.assertTrue(link.is_symlink())
-        self.assertEqual(os.readlink(link), str(main_fs))
-        return main_fs, link
+        done = self.link_filestore()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        own = self.wt / ".odoo" / "data" / "filestore" / "demo_feature"
+        self.assertFalse(own.is_symlink())
+        self.assertTrue(os.path.samefile(own / "ab" / "logo", main_fs / "ab" / "logo"))
+        return main_fs, own
 
-    def test_filestore_link_is_idempotent_and_keeps_copies(self):
-        main_fs, link = self.share_main_filestore()
-        again = subprocess.run(["bash", str(SCRIPTS / "filestore_link.sh"), str(self.wt)],
-                               capture_output=True, text=True, env=self.env)
+    def link_filestore(self):
+        return subprocess.run(["bash", str(SCRIPTS / "filestore_link.sh"), str(self.wt)],
+                              capture_output=True, text=True, env=self.env)
+
+    def test_filestore_is_hard_linked_once_and_never_refilled(self):
+        main_fs, own = self.share_main_filestore()
+        (main_fs / "ab" / "later").write_text("new in main")
+        (own / "ab" / "mine").write_text("worktree file")
+        again = self.link_filestore()
         self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertEqual(os.readlink(link), str(main_fs))
-        link.unlink()
-        link.mkdir()
-        (link / "copied").write_text("x")
-        fixed = subprocess.run(["bash", str(SCRIPTS / "filestore_link.sh"), str(self.wt)],
-                               capture_output=True, text=True, env=self.env)
-        self.assertEqual(fixed.returncode, 0, fixed.stderr)
-        self.assertTrue(link.is_symlink())
-        baks = list(link.parent.glob("demo_feature.bak-*"))
-        self.assertEqual(len(baks), 1)
-        self.assertEqual((baks[0] / "copied").read_text(), "x")
+        self.assertFalse((own / "ab" / "later").exists())
+        self.assertTrue((own / "ab" / "mine").exists())
+        self.assertFalse((main_fs / "ab" / "mine").exists())
+        # A deletion in the worktree folder leaves the primary file in place.
+        (own / "ab" / "logo").unlink()
+        self.assertEqual((main_fs / "ab" / "logo").read_text(), "main logo")
 
-    def test_remove_unlinks_shared_filestore_but_never_deletes_main(self):
-        main_fs, link = self.share_main_filestore()
+    def test_filestore_converts_an_old_shared_link(self):
+        main_fs, own = self.share_main_filestore()
+        import shutil
+        shutil.rmtree(own)
+        own.symlink_to(main_fs)
+        done = self.link_filestore()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(own.is_symlink())
+        self.assertTrue(os.path.samefile(own / "ab" / "logo", main_fs / "ab" / "logo"))
+        self.assertEqual(list(own.parent.glob("demo_feature.tmp-*")), [])
+
+    def test_remove_deletes_own_filestore_but_never_main(self):
+        main_fs, own = self.share_main_filestore()
         done = self.remove("--yes", str(self.wt))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(self.wt.exists())
+        self.assertEqual((main_fs / "ab" / "logo").read_text(), "main logo")
+
+    def test_remove_unlinks_old_shared_link_but_never_deletes_main(self):
+        main_fs, own = self.share_main_filestore()
+        import shutil
+        shutil.rmtree(own)
+        own.symlink_to(main_fs)
+        done = self.remove("--yes", str(self.wt))
+        self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("primary filestore untouched", done.stdout)
         self.assertEqual((main_fs / "ab" / "logo").read_text(), "main logo")
 
-    def test_remove_refuses_real_filestore_inside_primary_checkout(self):
-        main_fs, link = self.share_main_filestore()
-        # The worktree's data dir aliases the primary one: its filestore dir is a real directory
-        # inside the primary checkout and must never be rm -rf'd.
+    def test_remove_own_filestore_inside_primary_data_keeps_main(self):
+        main_fs, own = self.share_main_filestore()
+        # Shared .odoo: the worktree's data dir is the primary one, so its own folder sits next
+        # to the primary filestore. Removing it must leave the primary folder intact.
+        import shutil
         wt_data = self.wt / ".odoo" / "data"
-        link.unlink()
-        wt_data.joinpath("filestore").rmdir()
-        wt_data.rmdir()
+        shutil.rmtree(wt_data)
         wt_data.symlink_to(self.main / ".odoo" / "data")
         (main_fs.parent / "demo_feature").mkdir()
-        (main_fs.parent / "demo_feature" / "keep").write_text("k")
+        os.link(main_fs / "ab" / "logo", main_fs.parent / "demo_feature" / "logo")
         done = self.remove("--yes", "--force", str(self.wt))
-        self.assertNotEqual(done.returncode, 0)
-        self.assertIn("primary checkout's filestore", done.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse((main_fs.parent / "demo_feature").exists())
         self.assertEqual((main_fs / "ab" / "logo").read_text(), "main logo")
-        self.assertTrue((main_fs.parent / "demo_feature" / "keep").exists())
 
     def shared_worktree(self):
         """A worktree whose .odoo links to the primary folder, with a pool allocation."""

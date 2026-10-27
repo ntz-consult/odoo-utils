@@ -17,6 +17,15 @@ The repository owns two files:
 - `.odoo/secrets.env` is ignored. A target named `upgrade-19` reads
   `ODOO_DIRECT_UPGRADE_19_API_KEY` from this file.
 
+Remote targets can instead come from an access service: for a target that is not
+in `config.toml`, `odoo-direct` sends `{"project": "<[project] name>"}` to the Unix
+socket `ODOO_ACCESS_SOCKET` (default `/run/odoo-access/creds.sock`) and gets each
+connection's URL, database, version, login, API key and five-letter rights
+(read, create, write, unlink, exec: `R`/`W` allow, `A` ask, `-` deny; model rows
+may be exact names or `prefix.*`). The rights become one tag, `odoo-access:<target>`.
+A target in `config.toml` wins. If the service does not answer, the command stops;
+it never falls back to a key in `secrets.env`.
+
 An XML-RPC target includes the login associated with its API key:
 
 ```toml

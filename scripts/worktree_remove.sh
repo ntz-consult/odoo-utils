@@ -152,9 +152,10 @@ if [[ -n "$DB" ]]; then
     PGPASSWORD="$PASSWORD" dropdb "${PG_ARGS[@]}" --if-exists --force "$DB"
 fi
 
-# The worktree's filestore is normally a symlink to the primary checkout's filestore: remove only
-# the link, NEVER what it points to. A real directory is removed only when it is not (and does not
-# resolve to) the primary filestore.
+# The worktree's filestore is its own folder of hard links to the primary files (older worktrees:
+# a symlink to the primary folder). Removing the folder removes only its links; the primary
+# files stay. A symlink is removed alone, NEVER what it points to. A real directory is refused
+# when it is, or contains, the primary filestore.
 FILESTORE="$DATA_DIR/filestore/$DB"
 MAIN_DATA_DIR="$(read_key "$MAIN_CONFIG" odoo.data_dir)"; MAIN_DATA_DIR="${MAIN_DATA_DIR:-$MAIN/.odoo/odoo-data}"
 MAIN_FILESTORE="$MAIN_DATA_DIR/filestore/${MAIN_DB:-$(basename "$MAIN")}"
@@ -163,11 +164,12 @@ if [[ -n "$DB" && -L "$FILESTORE" ]]; then
     rm -f -- "$FILESTORE"
 elif [[ -n "$DB" && -d "$FILESTORE" ]]; then
     REAL_FS="$(cd "$FILESTORE" && pwd -P)"
-    if [[ -e "$MAIN_FILESTORE" && "$REAL_FS" -ef "$MAIN_FILESTORE" ]] || [[ "$REAL_FS" == "$MAIN"/* ]]; then
-        die "refusing: $FILESTORE resolves to the primary checkout's filestore"
+    REAL_MAIN_FS="$(cd "$MAIN_FILESTORE" 2>/dev/null && pwd -P || echo "$MAIN_FILESTORE")"
+    if [[ "$REAL_FS" == "$REAL_MAIN_FS" || "$REAL_MAIN_FS" == "$REAL_FS"/* ]]; then
+        die "refusing: $FILESTORE is or contains the primary checkout's filestore"
     fi
     if [[ "$REAL_FS" != "$ROOT"/* ]]; then
-        echo "Removing filestore $FILESTORE"
+        echo "Removing filestore $FILESTORE (own hard links; primary filestore untouched)"
         rm -rf -- "$FILESTORE"
     fi
 fi

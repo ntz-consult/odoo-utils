@@ -84,12 +84,16 @@ if [[ "$WORKTREE" == true ]]; then
         python3 "$SCRIPT_DIR/config.py" shared-db "$PROJECT_ROOT" >/dev/null || exit 1
         EXCLUDE_FILE="$(git rev-parse --git-path info/exclude)"
         grep -Fxq '/.odoo' "$EXCLUDE_FILE" 2>/dev/null || printf '%s\n' '/.odoo' >> "$EXCLUDE_FILE"
-        if [[ -f "$MAIN_WORKTREE/PROJECT_RULES.md" ]]; then
-            if [[ -e "$PROJECT_ROOT/PROJECT_RULES.md" && ! -L "$PROJECT_ROOT/PROJECT_RULES.md" ]]; then
-                rm -f "$PROJECT_ROOT/PROJECT_RULES.md"
+        # The project's rules file lives in the main checkout: a real AGENTS.md, or the older
+        # PROJECT_RULES.md. The worktree only links to it.
+        RULES_NAME=PROJECT_RULES.md
+        [[ -f "$MAIN_WORKTREE/AGENTS.md" && ! -L "$MAIN_WORKTREE/AGENTS.md" ]] && RULES_NAME=AGENTS.md
+        if [[ -f "$MAIN_WORKTREE/$RULES_NAME" ]]; then
+            if [[ -L "$PROJECT_ROOT/$RULES_NAME" && "$(readlink -- "$PROJECT_ROOT/$RULES_NAME")" != "$MAIN_WORKTREE/$RULES_NAME" ]]; then
+                rm -f "$PROJECT_ROOT/$RULES_NAME"
             fi
-            if [[ ! -L "$PROJECT_ROOT/PROJECT_RULES.md" ]]; then
-                ln -s "$MAIN_WORKTREE/PROJECT_RULES.md" "$PROJECT_ROOT/PROJECT_RULES.md"
+            if [[ ! -e "$PROJECT_ROOT/$RULES_NAME" && ! -L "$PROJECT_ROOT/$RULES_NAME" ]]; then
+                ln -s "$MAIN_WORKTREE/$RULES_NAME" "$PROJECT_ROOT/$RULES_NAME"
             fi
         fi
         LINKER="$MAIN_WORKTREE/.odoo-sh-rules/scripts/link-repository"
@@ -113,19 +117,22 @@ if [[ "$WORKTREE" == true ]]; then
     if [[ "$MAIN_WORKTREE" != "$PROJECT_ROOT" && -f "$MAIN_WORKTREE/.odoo/secrets.env" ]]; then
         ln -sfn "$MAIN_WORKTREE/.odoo/secrets.env" "$SECRETS_FILE"
     fi
-    # The agent-rules overlay (AGENTS.md, PROJECT_RULES.md, .odoo-sh-rules) is untracked and
+    # The agent-rules overlay (the project's rules file, .odoo-sh-rules) is untracked and
     # ignored, so `git worktree add` does not bring it. Install it from the primary checkout.
-    # PROJECT_RULES.md is a symlink to the primary file. The worktree does not get a copy.
+    # The rules file (a real AGENTS.md, or the older PROJECT_RULES.md) is a symlink to the
+    # primary file. The worktree does not get a copy.
     LINKER="$MAIN_WORKTREE/.odoo-sh-rules/scripts/link-repository"
-    if [[ "$MAIN_WORKTREE" != "$PROJECT_ROOT" && -x "$LINKER" && -f "$MAIN_WORKTREE/PROJECT_RULES.md" ]]; then
-        if [[ ! -e "$PROJECT_ROOT/PROJECT_RULES.md" ]]; then
-            ln -s "$MAIN_WORKTREE/PROJECT_RULES.md" "$PROJECT_ROOT/PROJECT_RULES.md"
+    RULES_NAME=PROJECT_RULES.md
+    [[ -f "$MAIN_WORKTREE/AGENTS.md" && ! -L "$MAIN_WORKTREE/AGENTS.md" ]] && RULES_NAME=AGENTS.md
+    if [[ "$MAIN_WORKTREE" != "$PROJECT_ROOT" && -x "$LINKER" && -f "$MAIN_WORKTREE/$RULES_NAME" ]]; then
+        if [[ ! -e "$PROJECT_ROOT/$RULES_NAME" ]]; then
+            ln -s "$MAIN_WORKTREE/$RULES_NAME" "$PROJECT_ROOT/$RULES_NAME"
         fi
         "$LINKER" "$PROJECT_ROOT" >/dev/null \
             || echo "Warning: could not link the agent rules into $PROJECT_ROOT; run: $LINKER $PROJECT_ROOT" >&2
         [[ -e "$PROJECT_ROOT/CLAUDE.md" || ! -e "$PROJECT_ROOT/AGENTS.md" ]] || ln -s AGENTS.md "$PROJECT_ROOT/CLAUDE.md"
     fi
-    # Share the primary checkout's filestore by symlink; never copy it.
+    # Give the worktree its own filestore folder, hard-linked from the primary one (no data copied).
     "$SCRIPT_DIR/filestore_link.sh" "$PROJECT_ROOT" \
         || echo "Warning: could not link the primary filestore; run: $SCRIPT_DIR/filestore_link.sh $PROJECT_ROOT" >&2
     echo "Created explicit worktree allocation: $WORKTREE_FILE"

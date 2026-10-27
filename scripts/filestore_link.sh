@@ -1,11 +1,13 @@
 #!/bin/bash
-# Worktrees share the primary checkout's filestore (Gerhard, 2026-10-15): the filestore is never
-# copied into a worktree; <data_dir>/filestore/<worktree_db> is a symlink to the primary
-# checkout's <data_dir>/filestore/<main_db>. Without it logos, images and attachments break.
+# Each worktree database gets its own filestore folder, filled once with hard links to the
+# primary checkout's files (Gerhard, 2026-10-26). No file data is copied, and a deletion in one
+# folder (Odoo's clean-up after rebuilding assets, a refresh's rsync --delete) no longer removes
+# the file anywhere else. Before this, worktrees shared the primary folder through a symlink.
 #
 # Source it and call `odoo_link_main_filestore ROOT`, or run it: filestore_link.sh [ROOT]
-# Idempotent. A real (copied) directory in the way is never deleted: an empty one is removed,
-# a non-empty one is renamed to <name>.bak-YYYYMMDD. The primary checkout is left untouched.
+# Idempotent: an existing non-empty folder is the worktree's own and is left alone (never
+# refilled). An old symlink is converted. If hard links fail it falls back to the symlink with a
+# warning, so a start is never blocked. The primary checkout is left untouched.
 
 _fsl_key() { python3 -c 'import json,sys
 d=json.loads(sys.argv[1])
@@ -30,7 +32,7 @@ odoo_filestore_identity() {
 }
 
 odoo_link_main_filestore() {
-    local root main id mid data db mdata mdb link target cur bak
+    local root main id mid data db mdata mdb link target tmp
     root="$(cd "${1:-.}" && git rev-parse --show-toplevel 2>/dev/null)" || { echo "filestore-link: not a Git worktree: ${1:-.}" >&2; return 1; }
     root="$(cd "$root" && pwd -P)"
     main="$(git -C "$root" worktree list --porcelain | awk '/^worktree / {print substr($0, 10); exit}')"
@@ -44,22 +46,23 @@ odoo_link_main_filestore() {
         echo "filestore-link: $link is the primary filestore itself; nothing to do" >&2; return 0
     fi
     mkdir -p -- "$target" "$data/filestore" || return 1
-    if [[ -L "$link" ]]; then
-        cur="$(readlink -- "$link")"
-        [[ "$cur" == "$target" ]] && return 0
-        echo "filestore-link: repairing $link (was -> $cur)" >&2
-        rm -f -- "$link"
-    elif [[ -d "$link" ]]; then
-        if rmdir -- "$link" 2>/dev/null; then :; else
-            bak="$link.bak-$(date +%Y%m%d)"
-            [[ -e "$bak" ]] && bak="$bak-$(date +%H%M%S)"
-            echo "filestore-link: keeping copied filestore as $bak ($(du -sh -- "$link" | cut -f1))" >&2
-            mv -- "$link" "$bak" || return 1
-        fi
-    elif [[ -e "$link" ]]; then
+    if [[ -d "$link" && ! -L "$link" ]]; then
+        [[ -z "$(ls -A -- "$link")" ]] || return 0   # the worktree's own folder: never refill it
+        rmdir -- "$link" || return 1
+    elif [[ -e "$link" && ! -L "$link" ]]; then
         echo "filestore-link: $link exists and is not a directory; leaving it" >&2; return 1
     fi
-    ln -s -- "$target" "$link" && echo "filestore-link: $link -> $target" >&2
+    tmp="$link.tmp-$$"
+    rm -rf -- "$tmp"
+    if cp -al -- "$target" "$tmp" 2>/dev/null; then
+        [[ -L "$link" ]] && { echo "filestore-link: converting shared link $link" >&2; rm -f -- "$link"; }
+        mv -T -- "$tmp" "$link" && echo "filestore-link: $link hard-linked from $target" >&2
+        return
+    fi
+    rm -rf -- "$tmp"
+    [[ -L "$link" ]] && return 0
+    echo "Warning: filestore-link: hard links from $target failed; linking the shared folder instead" >&2
+    ln -s -- "$target" "$link"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -45,6 +46,10 @@ EXEC_ALIASES = {
 }
 AUDIT_LOG = "odoo-direct-audit.log"
 TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+# Remote targets, their rights and keys come from the odoo-access service (sys-admin decision 31).
+ACCESS_SOCKET = "/run/odoo-access/creds.sock"
+ACCESS_OPERATIONS = ("read", "create", "write", "unlink", "exec")  # the order of the five letters
+SERVICE_KEYS: dict[str, str] = {}  # target -> API key, filled only from the service, never printed
 
 
 class TargetError(RuntimeError):
@@ -146,14 +151,25 @@ def validate_model_rules(tag_name: str, tag: dict) -> dict:
     return models
 
 
+def matching_model(models: dict, model):
+    """The model rule that applies: the exact name, else the longest ``prefix.*`` pattern."""
+    if not model:
+        return None
+    if model in models:
+        return model
+    patterns = [key for key in models if key.endswith(".*") and model.startswith(key[:-1])]
+    return max(patterns, key=len, default=None)
+
+
 def tag_rule(tag_name: str, tag: dict, operation: str, model=None, method=None, fields=None):
     """Return ``(policy, source)`` for one tag; the most specific matching rule wins."""
     policy, source = tag[operation], f"tags.{tag_name}.{operation}"
     models = validate_model_rules(tag_name, tag)
-    rule = models.get(model) if model else None
-    if rule is None:
+    key = matching_model(models, model)
+    if key is None:
         return policy, source
-    base = f'tags.{tag_name}.models."{model}"'
+    rule = models[key]
+    base = f'tags.{tag_name}.models."{key}"'
     if operation in rule:
         policy, source = rule[operation], f"{base}.{operation}"
     if operation == "exec" and method in rule.get("methods", {}):
@@ -243,6 +259,73 @@ def audit(args, label: str, target_config: dict, policy: str, source: str, field
         print(f"Warning: audit log not written: {exc}", file=sys.stderr)
 
 
+def ask_access(project: str) -> dict:
+    """Ask the odoo-access service for the project's connections: one JSON line each way."""
+    path = os.environ.get("ODOO_ACCESS_SOCKET", ACCESS_SOCKET)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10)
+            sock.connect(path)
+            sock.sendall(json.dumps({"project": project}).encode() + b"\n")
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        return json.loads(data or b"null") or {}
+    except (OSError, ValueError) as exc:
+        raise TargetError(
+            f"The odoo-access service did not answer at {path} ({type(exc).__name__}). Remote targets and "
+            "their keys come only from it: check `systemctl status odoo-access` or ask Gerhard."
+        ) from exc
+
+
+def access_tag(rights: dict) -> dict:
+    """Five-letter rights as an odoo-direct tag: R/W allow, A ask, - deny; the ``*`` row is the base."""
+    def policies(code: str) -> dict:
+        if not re.fullmatch(r"[RA-][WA-]{4}", str(code)):
+            raise TargetError(f"The odoo-access service sent an invalid rights code {code!r}.")
+        return {op: "allow" if ch in "RW" else "ask" if ch == "A" else "deny" for op, ch in zip(ACCESS_OPERATIONS, code)}
+    tag = policies(rights.get("*", "-----"))
+    tag["models"] = {model: policies(code) for model, code in rights.items() if model != "*"}
+    return tag
+
+
+def add_access_targets(config: dict) -> None:
+    """Add the project's remote targets from the odoo-access service. A target in config.toml wins."""
+    project = (config.get("project") or {}).get("name")
+    if not project:
+        return
+    answer = ask_access(project)
+    if not answer.get("ok"):
+        raise TargetError(f"The odoo-access service refused: {answer.get('error', 'no reason given')}")
+    targets, tags = config.setdefault("targets", {}), config.setdefault("tags", {})
+    for conn in answer.get("connections") or []:
+        name = conn["name"]
+        if name in targets:
+            continue
+        tag_name = f"odoo-access:{name}"
+        tags[tag_name] = access_tag(conn.get("rights") or {})
+        targets[name] = {"url": conn["url"], "database": conn["database"], "odoo_version": conn["odoo_version"],
+                         "username": conn.get("login", ""), "tags": [tag_name], "source": "odoo-access"}
+        SERVICE_KEYS[name] = conn["api_key"]
+    config["access_unavailable"] = {
+        item["name"]: item["reason"] for item in answer.get("unavailable") or [] if item["name"] not in targets
+    }
+
+
+def require_target(config: dict, target_name: str) -> None:
+    """Raise a clear error for a target that is neither in config.toml nor handed out by the service."""
+    if target_name in (config.get("targets") or {}):
+        return
+    reason = (config.get("access_unavailable") or {}).get(target_name)
+    if reason:
+        raise TargetError(f"Target {target_name!r} is not available: {reason}.")
+    declared = ", ".join(sorted(config.get("targets") or {})) or "none"
+    raise TargetError(f"Unknown target {target_name!r}. Declared targets: {declared}")
+
+
 def target_client(config: dict, target_name: str):
     if not TARGET_NAME_RE.fullmatch(target_name):
         raise TargetError(f"Invalid target name: {target_name!r}")
@@ -262,11 +345,12 @@ def target_client(config: dict, target_name: str):
         ) from exc
     if version < 17:
         raise TargetError(f"Target {target_name!r} runs unsupported Odoo {version}; minimum is 17.")
-    variable = secret_variable(target_name, target.get("database", ""))
+    from_service = target_name in SERVICE_KEYS and target.get("source") == "odoo-access"
+    variable = "the odoo-access service" if from_service else secret_variable(target_name, target.get("database", ""))
     resolved = {
         "url": target.get("url", ""),
         "database": target.get("database", ""),
-        "api_key": os.environ.get(variable, ""),
+        "api_key": SERVICE_KEYS[target_name] if from_service else os.environ.get(variable, ""),
         "odoo_version": version,
     }
     if version < 19:
@@ -283,14 +367,19 @@ def print_targets(config: dict, as_json: bool) -> None:
     targets = config.get("targets", {})
     rows = []
     for name, target in sorted(targets.items()):
+        from_service = target.get("source") == "odoo-access" and name in SERVICE_KEYS
+        has_key = from_service or os.environ.get(secret_variable(name, target.get("database", "")))
         rows.append({
             "target": name,
             "database": target.get("database", ""),
             "endpoint": urlsplit(target.get("url", "")).netloc,
             "tags": ", ".join(target.get("tags", [])),
             "odoo": target.get("odoo_version", ""),
-            "credentials": "configured" if os.environ.get(secret_variable(name, target.get("database", ""))) else "missing",
+            "credentials": "configured" if has_key else "missing",
+            "source": "odoo-access" if from_service else "config.toml",
         })
+    for name, reason in sorted((config.get("access_unavailable") or {}).items()):
+        rows.append({"target": name, "source": "odoo-access", "credentials": reason})
     if as_json:
         print(json.dumps(rows, sort_keys=True))
     else:
@@ -513,9 +602,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     config = load_project_config()
     if raw and raw[0] == "targets":
+        try:
+            add_access_targets(config)
+        except TargetError as exc:
+            print(f"Warning: {exc}", file=sys.stderr)
         print_targets(config, "--json" in raw[1:])
         return 0
     args = build_parser().parse_args(raw)
+    if args.target not in (config.get("targets") or {}):
+        add_access_targets(config)
+        require_target(config, args.target)
     client, target_config, label = target_client(config, args.target)
     policy, source, fields = scoped_policy(config, args)
     endpoint = urlsplit(target_config["url"]).netloc or "invalid-host"

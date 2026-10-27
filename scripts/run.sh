@@ -100,7 +100,7 @@ for ((i = 0; i < ${#ODOO_ARGS[@]}; i++)); do
 done
 odoo_reserve_ports "Odoo server for ${DB_NAME} (odoo-run)" "${ODOO_PORT_OWNER:-odoo-${DB_NAME}}" "${RESERVE_PORTS[@]}" || exit 1
 
-# Worktrees use the primary checkout's filestore through a symlink (never a copy); check/repair it.
+# Worktrees get their own filestore folder hard-linked from the primary one once; check/create it.
 source "$SCRIPT_DIR/filestore_link.sh"
 odoo_link_main_filestore "$PROJECT_ROOT" || echo "Warning: could not link the primary filestore; images/assets may break." >&2
 

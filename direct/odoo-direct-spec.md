@@ -7,6 +7,18 @@
 3. Merge optional `.odoo/worktree.toml` over it.
 4. Load ignored `.odoo/secrets.env`.
 5. Resolve the exact positional target name. No default target exists.
+6. A name not in the configuration is asked from the access service (below).
+
+## Access service
+
+Remote targets can instead come from an access service: for a target that is not
+in `config.toml`, `odoo-direct` sends `{"project": "<[project] name>"}` to the Unix
+socket `ODOO_ACCESS_SOCKET` (default `/run/odoo-access/creds.sock`) and gets each
+connection's URL, database, version, login, API key and five-letter rights
+(read, create, write, unlink, exec: `R`/`W` allow, `A` ask, `-` deny; model rows
+may be exact names or `prefix.*`). The rights become one tag, `odoo-access:<target>`.
+A target in `config.toml` wins. If the service does not answer, the command stops;
+it never falls back to a key in `secrets.env`.
 
 ## Target
 
@@ -25,7 +37,7 @@ or target fallback.
 Every tag declares `read`, `create`, `write`, `unlink`, and `exec`. Valid values
 are `allow`, `ask`, and `deny`. All keys are mandatory. Multiple tags resolve to
 the strictest value using `deny > ask > allow`. Policy comes only from
-`.odoo/config.toml`. Target and tag names do not add extra restrictions.
+`.odoo/config.toml` and, for service targets, the service's rights. Target and tag names do not add extra restrictions.
 
 - `allow` executes without a conversation pause.
 - `ask` previews and requires the unchanged command with `--confirm`.

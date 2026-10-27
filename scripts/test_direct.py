@@ -327,5 +327,130 @@ class MainPolicyTests(unittest.TestCase):
         self.assertTrue(json.loads(lines[0])["confirmed"])
 
 
+
+def access_answer():
+    return {"ok": True, "project": "ibcorr", "connections": [
+        {"name": "production", "url": "https://other.odoo.com", "database": "ignored", "odoo_version": 19,
+         "login": "", "api_key": "service-key-production", "rights": {"*": "RAAAA"}},
+        {"name": "live", "url": "https://ibcorr.odoo.com", "database": "ibcorr-main", "odoo_version": 19, "login": "",
+         "api_key": "service-key-live",
+         "rights": {"*": "RAAAA", "helpdesk.ticket": "RWWAA", "helpdesk.*": "R----", "account.analytic.line": "RWWWW"}},
+        {"name": "old", "url": "https://old.example.com", "database": "old17", "odoo_version": 17,
+         "login": "api@example.com", "api_key": "service-key-old", "rights": {"*": "R-A--"}},
+    ], "unavailable": [{"name": "staging", "reason": "paused on the access page"}]}
+
+
+def with_access(value=None, answer=None):
+    value = value or config()
+    value["project"] = {"name": "ibcorr"}
+    with patch.object(CLI, "ask_access", return_value=answer or access_answer()) as ask:
+        CLI.add_access_targets(value)
+    ask.assert_called_once_with("ibcorr")
+    return value
+
+
+class AccessServiceTests(unittest.TestCase):
+    """Remote targets that are not in config.toml come from the odoo-access service."""
+
+    def setUp(self):
+        CLI.SERVICE_KEYS.clear()
+
+    def test_service_targets_are_added_and_config_targets_win(self):
+        value = with_access()
+        self.assertEqual(value["targets"]["production"]["url"], "https://example.odoo.com")  # config.toml wins
+        self.assertNotIn("production", CLI.SERVICE_KEYS)
+        self.assertEqual(value["targets"]["live"]["database"], "ibcorr-main")
+        self.assertEqual(value["targets"]["old"]["username"], "api@example.com")
+
+    def test_service_key_is_used_and_never_an_environment_key(self):
+        value = with_access()
+        with patch.dict(os.environ, {"ODOO_DIRECT_LIVE_API_KEY": "file-key"}, clear=True):
+            _client, target, _ = CLI.target_client(value, "live")
+        self.assertEqual(target["api_key"], "service-key-live")
+
+    def test_five_letters_become_the_same_policies(self):
+        value = with_access()
+        rule = lambda op, model=None, method=None: CLI.resolve_policy(value, "live", op, model=model, method=method)
+        self.assertEqual([rule(op) for op in ("read", "create", "write", "unlink", "exec")],
+                         ["allow", "ask", "ask", "ask", "ask"])
+        self.assertEqual([rule(op, "helpdesk.ticket") for op in ("read", "create", "write", "unlink", "exec")],
+                         ["allow", "allow", "allow", "ask", "ask"])
+        self.assertEqual(rule("write", "account.analytic.line"), "allow")
+        self.assertEqual(rule("exec", "helpdesk.ticket", "write"), "ask")  # exec stays ask, alias allow: strictest
+        self.assertEqual(rule("exec", "account.analytic.line", "unlink"), "allow")
+        old = [CLI.resolve_policy(value, "old", op) for op in ("read", "create", "write", "unlink", "exec")]
+        self.assertEqual(old, ["allow", "deny", "ask", "deny", "deny"])
+
+    def test_a_model_pattern_covers_the_models_under_it_and_exact_wins(self):
+        value = with_access()
+        self.assertEqual(CLI.resolve_rule(value, "live", "write", model="helpdesk.stage"),
+                         ("deny", 'tags.odoo-access:live.models."helpdesk.*".write'))
+        self.assertEqual(CLI.resolve_policy(value, "live", "write", model="helpdesk.ticket"), "allow")
+        self.assertEqual(CLI.resolve_policy(value, "live", "write", model="helpdesks.x"), "ask")
+
+    def test_relational_rule_still_applies_to_service_rights(self):
+        value = with_access()
+        args = CLI.build_parser().parse_args(["live", "write", "account.analytic.line", "[4]", "{'tag_ids': [(6, 0, [1])]}"])
+        policy, source, _ = CLI.scoped_policy(value, args)
+        self.assertEqual(policy, "ask")
+        self.assertIn("relational commands", source)
+
+    def test_paused_or_unknown_target_says_why(self):
+        value = with_access()
+        with self.assertRaisesRegex(CLI.TargetError, "staging.*paused on the access page"):
+            CLI.require_target(value, "staging")
+        with self.assertRaisesRegex(CLI.TargetError, "Unknown target 'nope'"):
+            CLI.require_target(value, "nope")
+
+    def test_no_project_name_means_no_service_targets(self):
+        value = config()
+        with patch.object(CLI, "ask_access") as ask:
+            CLI.add_access_targets(value)
+        ask.assert_not_called()
+        self.assertNotIn("live", value["targets"])
+
+    def test_service_down_is_a_clear_error(self):
+        value = config()
+        value["project"] = {"name": "ibcorr"}
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"ODOO_ACCESS_SOCKET": str(Path(tmp) / "none.sock")}):
+            with self.assertRaisesRegex(CLI.TargetError, "odoo-access service"):
+                CLI.add_access_targets(value)
+
+    def test_a_refusal_is_a_clear_error(self):
+        value = config()
+        value["project"] = {"name": "ibcorr"}
+        with patch.object(CLI, "ask_access", return_value={"ok": False, "error": "Unknown project ibcorr."}):
+            with self.assertRaisesRegex(CLI.TargetError, "Unknown project ibcorr"):
+                CLI.add_access_targets(value)
+
+    def test_ask_access_speaks_one_json_line_over_the_socket(self):
+        import socketserver, threading
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                request = json.loads(self.rfile.readline())
+                self.wfile.write(json.dumps({"ok": True, "project": request["project"], "connections": []}).encode() + b"\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "creds.sock")
+            server = socketserver.UnixStreamServer(path, Handler)
+            threading.Thread(target=server.handle_request, daemon=True).start()
+            with patch.dict(os.environ, {"ODOO_ACCESS_SOCKET": path}):
+                self.assertEqual(CLI.ask_access("ibcorr"), {"ok": True, "project": "ibcorr", "connections": []})
+            server.server_close()
+
+    def test_targets_list_shows_where_each_target_comes_from(self):
+        value = with_access()
+        with patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()) as output:
+            CLI.print_targets(value, True)
+        rows = {row["target"]: row for row in json.loads(output.getvalue())}
+        self.assertEqual(rows["live"]["source"], "odoo-access")
+        self.assertEqual(rows["live"]["credentials"], "configured")
+        self.assertEqual(rows["production"]["source"], "config.toml")
+        self.assertEqual(rows["staging"], {"target": "staging", "source": "odoo-access",
+                                           "credentials": "paused on the access page"})
+        self.assertNotIn("service-key", output.getvalue())
+
 if __name__ == "__main__":
     unittest.main()

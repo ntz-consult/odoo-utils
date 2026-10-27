@@ -14,6 +14,32 @@ from pathlib import Path
 from scripts.odoo_sh_refresh import SAST, Failed, Refresh, check_config
 
 
+class WorktreeTargetTest(unittest.TestCase):
+    def test_shared_worktree_resolves_its_private_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp) / 'ibcorr'
+            root = Path(tmp) / 'ibcorr-refresh-test'
+            (main / '.odoo').mkdir(parents=True)
+            root.mkdir()
+            (main / '.odoo/config.toml').write_text('version=1\n[project]\nname="ibcorr"\n[database]\nname="ibcorr"\n')
+            (root / '.odoo').symlink_to(main / '.odoo', target_is_directory=True)
+            refresh = Refresh.__new__(Refresh)
+            refresh.checkout = root
+            with patch('scripts.odoo_sh_refresh.runtime_config.primary_worktree', return_value=main), \
+                    patch('scripts.odoo_sh_refresh.runtime_config.worktree_allocation_path', return_value=root / 'allocation.toml'):
+                self.assertEqual(refresh.project_database(), 'ibcorr_refresh_test')
+
+    def test_main_checkout_keeps_its_machine_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.odoo').mkdir()
+            (root / '.odoo/config.toml').write_text('version=1\n[database]\nname="portable"\n')
+            (root / '.odoo/worktree.toml').write_text('[database]\nname="local_main"\n')
+            refresh = Refresh.__new__(Refresh)
+            refresh.checkout = root
+            self.assertEqual(refresh.project_database(), 'local_main')
+
+
 class CountsTest(unittest.TestCase):
     def make_refresh(self, baseline, counts):
         refresh = Refresh.__new__(Refresh)
@@ -106,3 +132,54 @@ class FilestoreTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ZipSourceTest(unittest.TestCase):
+    """--zip restores a backup zip downloaded from Odoo.sh (dump.sql + filestore/) instead of SSH."""
+
+    def make_refresh(self, tmp):
+        import zipfile
+        tmp = Path(tmp)
+        archive = tmp / 'ntz-consult-ibcorr-main-29844790_2026-10-26_162114_test_fs.zip'
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('dump.sql', 'CREATE TABLE x ();\n')
+            z.writestr('filestore/ab/abc', 'new')
+        refresh = Refresh.__new__(Refresh)
+        refresh.args = types.SimpleNamespace(zip=str(archive), with_filestore=False)
+        refresh.zip = archive
+        refresh.state = tmp / 'state'
+        refresh.state.mkdir()
+        refresh.dump = tmp / 'dump.sql'
+        refresh.data_dir = tmp / 'data'
+        refresh.db = 'ibcorr'
+        refresh.status = {}
+        refresh.step = lambda name: None
+        refresh.psql = lambda *a, **k: '1'
+        return refresh
+
+    def test_backup_time_and_size_come_from_the_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            refresh = self.make_refresh(tmp)
+            moment, size = refresh.zip_backup()
+            self.assertEqual(moment, dt.datetime(2026, 10, 26, 16, 21, 14, tzinfo=dt.timezone.utc))
+            self.assertEqual(size, len('CREATE TABLE x ();\n'))
+
+    @patch('scripts.odoo_sh_refresh.log')
+    def test_download_extracts_the_dump(self, _log):
+        with tempfile.TemporaryDirectory() as tmp:
+            refresh = self.make_refresh(tmp)
+            refresh.download()
+            self.assertEqual(refresh.dump.read_text(), 'CREATE TABLE x ();\n')
+            self.assertEqual(refresh.dump.stat().st_mode & 0o777, 0o600)
+
+    @patch('scripts.odoo_sh_refresh.log')
+    def test_filestore_is_replaced_from_the_zip(self, _log):
+        with tempfile.TemporaryDirectory() as tmp:
+            refresh = self.make_refresh(tmp)
+            target = refresh.data_dir / 'filestore' / 'ibcorr'
+            (target / 'old').mkdir(parents=True)
+            (target / 'old/gone').write_text('old')
+            refresh.filestore()
+            self.assertEqual((target / 'ab/abc').read_text(), 'new')
+            self.assertFalse((target / 'old/gone').exists())
+            self.assertFalse((refresh.state / 'filestore.part').exists())

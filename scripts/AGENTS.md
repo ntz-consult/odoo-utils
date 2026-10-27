@@ -6,6 +6,7 @@ These owner instructions apply to every coding agent, regardless of provider or 
 
 - Keep `AGENTS.md` as the canonical instruction file. `CLAUDE.md` is only a compatibility symlink to `AGENTS.md`; never keep separate rules there.
 - Keep shared policies, skills, and workflows agent agnostic. Provider-specific launchers and configuration are adapters, not separate sources of behavioral rules. Do not require a named provider for ordinary work or review.
+- Provider-specific files are allowed only for technical wiring, such as the `CLAUDE.md` symlink or a skills folder that links to the shared skills. Anything about how we work (rules, permissions, access policy, approvals, workflows) lives only in `AGENTS.md` and the project's own shared configuration, for Odoo projects `.odoo/config.toml`. Never put such rules in provider files such as `.claude/settings.local.json`. The Odoo starting policy for every project is production read allow, and create, write, unlink and exec ask; any other grant is recorded in that project's `config.toml` and decisions.
 - Ask one question at a time, using the existing question-count convention when applicable.
 - Put every answer option in its own paragraph, beginning with a bold letter label such as **A.**, **B.**, **C.**, or **D.**
 - Leave a blank line between options. Never combine several options into one paragraph or put the question in a code block.
@@ -20,6 +21,7 @@ shared runtime from `.odoo/`:
 ```text
 .odoo/config.toml    committed runtime, targets, tags, and policies
 .odoo/secrets.env    ignored database passwords and target API keys
+                     (on Solomon remote targets and keys come from the odoo-access service)
 .odoo/worktree.toml  optional ignored machine overrides (not shared-worktree ports)
 .odoo/dump.sql       ignored source used by odoo-fresh
 .odoo/odoo.conf      ignored generated Odoo server configuration
@@ -56,7 +58,8 @@ With a port register (below) `--http-port` and `--test-range-start` are optional
 the command takes the first free slot of the project's pool.
 
 The command also installs the primary checkout's untracked agent-rules overlay
-(`PROJECT_RULES.md`, `AGENTS.md`, `.odoo-sh-rules`) when it has one, through its
+(`AGENTS.md` linked to the primary file, `.odoo-sh-rules`, docs, gate and Odoo skills) when it
+has one, through its
 `scripts/link-repository`.
 
 The command symlinks `secrets.env` from the primary checkout. It records the
@@ -64,7 +67,7 @@ worktree database and ports in `.odoo/worktree.toml`; configuration never merges
 from a parent repository.
 
 When a worktree is finished, remove all of it: stop its server and release its
-port, drop its database, delete only its filestore link, delete the folder, Git
+port, drop its database, delete only its own filestore folder, delete the folder, Git
 metadata, cache config and log, then delete the merged branch. Nothing of a
 finished worktree may remain.
 
@@ -107,6 +110,7 @@ transport or target.
 
 Target API keys use the derived name `ODOO_DIRECT_<TARGET>_API_KEY` in
 `.odoo/secrets.env`, replacing non-alphanumeric target-name characters with `_`.
+A target not in `config.toml` is asked from the access service (`direct/README.md`).
 
 ## Runtime commands
 
@@ -156,7 +160,7 @@ name comes from the directory name (`ibcorr-ticket-00017` uses
 `ibcorr_ticket_00017`). The generated `odoo.conf` for that database is written
 under `~/.cache/odoo-utils/conf/`, so starting the worktree does not rewrite the
 primary `odoo.conf`. `odoo-init-env --worktree` sets up this link for the `ibcorr`
-project; it does not allocate the ports. `PROJECT_RULES.md` in a new worktree is a
+project; it does not allocate the ports. `AGENTS.md` in a new worktree is a
 symlink to the primary checkout's file.
 
 ```bash
