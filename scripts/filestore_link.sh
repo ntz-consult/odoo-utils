@@ -42,6 +42,15 @@ odoo_link_main_filestore() {
     mid="$(odoo_filestore_identity "$main")"; mdata="${mid%%|*}"; mdb="${mid#*|}"
     target="$mdata/filestore/$mdb"
     link="$data/filestore/$db"
+    # Sessions moved to a private data_dir. The existing filestore folder stays put, and
+    # this link points at it. Do not copy it into the private directory.
+    if [[ -L "$link" && "$db" != "$mdb" ]]; then
+        kept="$mdata/filestore/$db"
+        if [[ -d "$kept" && "$(readlink -f -- "$link")" == "$(readlink -f -- "$kept")" ]]; then
+            echo "filestore-link: $link already points at the worktree folder; leaving it" >&2
+            return 0
+        fi
+    fi
     if [[ "$db" == "$mdb" && "$data" == "$mdata" ]] || [[ "$link" -ef "$target" && ! -L "$link" ]]; then
         echo "filestore-link: $link is the primary filestore itself; nothing to do" >&2; return 0
     fi

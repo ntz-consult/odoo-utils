@@ -14,7 +14,7 @@ worktree metadata as `odoo-worktree.toml`. They never inherit the main port.
 On Solomon, worktree creation runs
 `odoo-worktree-ports assign PROJECT --root PATH --db DATABASE`. It writes the
 allocation without starting a server or reserving a port. `odoo-url` prints the user test URL as
-`http://solomon:<assigned-port>`; loopback URLs remain internal tooling addresses.
+`https://<folder>.solomon/`. Loopback URLs remain internal tooling addresses.
 
 See [scripts/README.md](scripts/README.md) for runtime commands and
 [direct/README.md](direct/README.md) for named Odoo targets.

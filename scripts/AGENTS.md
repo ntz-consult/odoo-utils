@@ -23,7 +23,7 @@ shared runtime from `.odoo/`:
 .odoo/secrets.env    ignored database passwords and target API keys
                      (on Solomon remote targets and keys come from the odoo-access service)
 .odoo/worktree.toml  optional ignored machine overrides (not shared-worktree ports)
-.odoo/dump.sql       ignored source used by odoo-fresh
+.odoo/dump.sql       ignored file odoo-fresh reads during a restore, then deleted
 .odoo/odoo.conf      ignored generated Odoo server configuration
 ```
 
@@ -44,7 +44,7 @@ creation allocates the slot with
 `odoo-worktree-ports assign PROJECT --root PATH --db DATABASE`. Read-only
 commands (`odoo-url`, `odoo-direct`, `odoo-lint`) never allocate; `odoo-run` and
 `odoo-test` repair a missing allocation before they start.
-Use `odoo-url` for user test links, `http://solomon:<assigned-port>`.
+Use `odoo-url` for user test links. It prints `https://<folder>.solomon/`.
 Localhost and loopback URLs are internal tool addresses only.
 
 A linked worktree with its own `.odoo` directory must receive an explicit
@@ -124,7 +124,8 @@ odoo-sync --module MODULE
 
 `odoo-run`, tests, installation, linting, sync, initialization, and refresh all
 use the same `.odoo/config.toml`. `odoo-fresh` reads `.odoo/dump.sql` unless the
-caller supplies `--dump`.
+caller supplies `--dump`. A successful refresh deletes that file and `prod.sql.gz`.
+Do not keep either one. The master, section 3, is the rule.
 
 ## Port pools
 

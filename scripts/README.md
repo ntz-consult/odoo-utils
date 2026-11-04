@@ -27,7 +27,7 @@ Worktree creation allocates it with
 `odoo-worktree-ports assign PROJECT --root PATH --db DATABASE`. The allocation is
 stored as `odoo-worktree.toml` in that worktree's private Git metadata, never
 through the shared `.odoo` symlink. `odoo-url` only reads; `odoo-run` and `odoo-test`
-repair a missing allocation before they start. Report `odoo-url` to the user, never a
+repair a missing allocation before they start. Report `odoo-url` to the user (`https://<folder>.solomon/`), never a
 localhost link.
 
 Create a runtime with explicit ports for a worktree with its own `.odoo` directory:

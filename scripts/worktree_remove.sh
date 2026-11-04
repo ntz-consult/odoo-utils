@@ -152,15 +152,21 @@ if [[ -n "$DB" ]]; then
     PGPASSWORD="$PASSWORD" dropdb "${PG_ARGS[@]}" --if-exists --force "$DB"
 fi
 
-# The worktree's filestore is its own folder of hard links to the primary files (older worktrees:
-# a symlink to the primary folder). Removing the folder removes only its links; the primary
-# files stay. A symlink is removed alone, NEVER what it points to. A real directory is refused
-# when it is, or contains, the primary filestore.
+# The worktree's filestore is its own folder of hard links to the primary files. A link to that
+# own folder is removed together with the folder. A link to the primary filestore is removed
+# alone. A real directory is refused when it is, or contains, the primary filestore.
 FILESTORE="$DATA_DIR/filestore/$DB"
 MAIN_DATA_DIR="$(read_key "$MAIN_CONFIG" odoo.data_dir)"; MAIN_DATA_DIR="${MAIN_DATA_DIR:-$MAIN/.odoo/odoo-data}"
 MAIN_FILESTORE="$MAIN_DATA_DIR/filestore/${MAIN_DB:-$(basename "$MAIN")}"
 if [[ -n "$DB" && -L "$FILESTORE" ]]; then
-    echo "Removing filestore link $FILESTORE (primary filestore untouched)"
+    TARGET_FS="$(readlink -f -- "$FILESTORE" 2>/dev/null || true)"
+    REAL_MAIN_FS="$(readlink -f -- "$MAIN_FILESTORE" 2>/dev/null || echo "$MAIN_FILESTORE")"
+    if [[ -n "$TARGET_FS" && -d "$TARGET_FS" && "$TARGET_FS" != "$REAL_MAIN_FS" ]]; then
+        echo "Removing filestore $TARGET_FS (own hard links; primary filestore untouched)"
+        rm -rf -- "$TARGET_FS"
+    else
+        echo "Removing filestore link $FILESTORE (primary filestore untouched)"
+    fi
     rm -f -- "$FILESTORE"
 elif [[ -n "$DB" && -d "$FILESTORE" ]]; then
     REAL_FS="$(cd "$FILESTORE" && pwd -P)"

@@ -278,6 +278,17 @@ odoo_release_ports() {
     "$tool" release "$@" --owner "$owner" >/dev/null 2>&1 || true
 }
 
+# Solomon's tailnet address, the fallback when a hostname does not resolve.
+ODOO_TAILNET_IP="100.105.180.75"
+
+# Print the browser host for a checkout. Each folder gets its own hostname so the
+# browser keeps a separate session_id cookie. The link is https://<folder>.solomon/
+# with no port (master rule, decision 36 and 37).
+odoo_test_host() {
+    local root="$1"
+    echo "$(basename "$root").solomon"
+}
+
 odoo_bootstrap() {
     local mode="${1:-local}"
     odoo_resolve_project "$PWD"

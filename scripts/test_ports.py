@@ -239,6 +239,7 @@ class WiringTests(PortsBase):
                                 "| --- | --- | --- | --- | --- | --- |\n<!-- port-tool:end -->\n")
         self.env = dict(os.environ, ODOO_PORTS_REGISTER=str(self.register_path),
                         PORT_TOOL_REGISTER=str(reservations),
+                        SOLOMON_HTTPS="none",
                         GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
                         GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
                         GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid",
@@ -301,6 +302,7 @@ class WiringTests(PortsBase):
         done = self.run_cmd(root, "run.sh")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("FAKE-ODOO-STARTED", done.stdout)
+        self.assertIn("https://beta.solomon/", done.stderr)
         conf = (root / ".odoo" / "odoo.conf").read_text()
         self.assertIn("http_port = 8097", conf)
         self.assertIn("gevent_port = 8597", conf)
@@ -560,6 +562,27 @@ class LinkedWorktreeTests(PortsBase):
         second = self.shared("alpha-next")
         self.assertEqual(ports.assign(self.register, "alpha", second, "alpha_next", environ=env)["http"], 8202)
 
+    def test_shared_worktree_gets_its_own_session_dir_and_keeps_the_filestore(self):
+        import config
+        wt = self.shared()
+        existing = self.primary / ".odoo" / "data" / "filestore" / "alpha_wt"
+        existing.mkdir(parents=True)
+        (existing / "logo").write_text("attachment")
+        ports.assign(self.register, "alpha", wt, "alpha_wt",
+                     environ={"ODOO_PORTS_LOCK": str(self.lock)})
+        written = tomllib.loads(config.worktree_allocation_path(wt).read_text())
+        data_dir = Path(written["odoo"]["data_dir"])
+        self.assertNotEqual(data_dir.resolve(), (self.primary / ".odoo" / "data").resolve())
+        self.assertTrue((data_dir / "sessions").is_dir())
+        link = data_dir / "filestore" / "alpha_wt"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual((link / "logo").read_text(), "attachment")
+        other = self.shared("alpha-other")
+        ports.assign(self.register, "alpha", other, "alpha_other",
+                     environ={"ODOO_PORTS_LOCK": str(self.lock)})
+        other_dir = Path(tomllib.loads(config.worktree_allocation_path(other).read_text())["odoo"]["data_dir"])
+        self.assertNotEqual(other_dir.resolve(), data_dir.resolve())
+
     def test_shared_odoo_without_a_database_name_is_refused(self):
         import shutil
 
@@ -599,7 +622,7 @@ class LinkedWorktreeTests(PortsBase):
                 ["bash", str(SCRIPTS / "url.sh")], cwd=wt,
                 env=env, text=True, capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual(done.stdout.splitlines()[0], "http://solomon:8201")
+            self.assertEqual(done.stdout.splitlines()[0], "https://alpha-wt.solomon/")
         self.assertEqual(allocation.read_bytes(), before)
         self.assertEqual(ports.checkout_ports(self.primary)[1] & {8096}, {8096})
 

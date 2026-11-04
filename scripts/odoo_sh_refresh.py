@@ -548,6 +548,16 @@ print('report.url verified: ' + params.get_param('report.url'))
         except OSError as exc:
             self.warnings.append("could not write the failure stamp: %s" % exc)
 
+    def discard_download(self):
+        """The restore has succeeded. This machine does not keep the dump."""
+        for path in (getattr(self, "dump", None), getattr(self, "gz", None)):
+            if path is None:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                self.warnings.append("could not remove %s: %s" % (path, exc))
+
     def after_hooks(self):
         self.step("after")
         for command in self.after:
@@ -591,6 +601,7 @@ print('report.url verified: ' + params.get_param('report.url'))
             self.stamp_source()
             self.after_hooks()
             self.status.update(result="ok", message="%s now holds backup %s" % (self.db, self.status["backup_utc"]))
+            self.discard_download()
         except Skip as exc:
             self.status.update(result=exc.result, message=str(exc))
         except Failed as exc:

@@ -479,9 +479,57 @@ def ports_lock(environ=None):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def private_data_dir(root: Path) -> Path:
+    """Session directory for a shared-.odoo worktree. It lives in Git metadata, not in .odoo."""
+    raw = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-path", "odoo-data"],
+        text=True,
+    ).strip()
+    return Path(raw)
+
+
+def primary_data_dir(root: Path) -> Path:
+    primary = config.primary_worktree(root)
+    if primary is None:
+        return root / ".odoo" / "data"
+    loaded = config.load_merged_config(primary / ".odoo/config.toml", primary / ".odoo/worktree.toml")
+    raw = (loaded.get("odoo") or {}).get("data_dir")
+    if raw:
+        return Path(os.path.expanduser(str(raw)))
+    return primary / ".odoo" / "data"
+
+
+def ensure_private_sessions(root: Path, database: str, data_dir: Path) -> None:
+    """Give the worktree its own sessions folder. Leave an existing filestore folder in place.
+
+    Odoo stores every login under data_dir/sessions. Shared worktrees used to inherit the
+    primary data_dir, so one server deleted another's session. The filestore folder is not
+    moved: filestore/<database> in the private directory is a link to the folder that already
+    exists under the primary data_dir.
+    """
+    data_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(data_dir, 0o700)
+    sessions = data_dir / "sessions"
+    sessions.mkdir(exist_ok=True)
+    os.chmod(sessions, 0o700)
+    existing = primary_data_dir(root) / "filestore" / database
+    if not existing.is_dir() or existing.is_symlink():
+        return
+    link_dir = data_dir / "filestore"
+    link_dir.mkdir(parents=True, exist_ok=True)
+    link = link_dir / database
+    if link.is_symlink() and link.resolve() == existing.resolve():
+        return
+    if link.exists() and not link.is_symlink():
+        return
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(existing)
+
+
 def worktree_text(database: str, ports: dict[str, int], data_dir: Path) -> str:
-    # data_dir is written here because the committed config.toml carries the primary's path,
-    # and the filestore must be the worktree's own folder.
+    # data_dir is written here because the committed config.toml carries the primary's path.
+    # A shared-.odoo worktree gets a private data_dir so its sessions are not the primary's.
     return (
         f'[odoo]\ndata_dir = "{data_dir}"\n\n'
         f'[database]\nname = "{database}"\n\n'
@@ -554,10 +602,11 @@ def assign(register: Register | None, project: str, root: Path, database: str,
             if others:
                 raise PortError(f"port {port} is also assigned to {', '.join(others)}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        data_dir = root / ".odoo" / "data"
         if shared:
-            inherited = config.load_merged_config(root / ".odoo/config.toml", root / ".odoo/worktree.toml")
-            data_dir = Path((inherited.get("odoo") or {}).get("data_dir") or data_dir).expanduser()
+            data_dir = private_data_dir(root)
+            ensure_private_sessions(root, database, data_dir)
+        else:
+            data_dir = root / ".odoo" / "data"
         text = worktree_text(database, ports, data_dir)
         if not path.is_file() or path.read_text() != text:
             _atomic_write(path, text)

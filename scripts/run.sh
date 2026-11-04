@@ -105,7 +105,11 @@ source "$SCRIPT_DIR/filestore_link.sh"
 odoo_link_main_filestore "$PROJECT_ROOT" || echo "Warning: could not link the primary filestore; images/assets may break." >&2
 
 LOG_FILE="${LOG_FILE:-$ENV_DIR/${DB_NAME}.log}"
-echo "Test URL (give Gerhard this, never a local port): http://solomon:${RUN_HTTP_PORT} (fallback http://100.105.180.75:${RUN_HTTP_PORT}); stop it when done" >&2
+if [[ "${SOLOMON_HTTPS:-}" != none ]] && [[ -x "$HOME/work/sys-admin/bin/solomon-https" ]]; then
+    "$HOME/work/sys-admin/bin/solomon-https" add "$(basename "$PROJECT_ROOT")" "$RUN_HTTP_PORT" \
+        || echo "Warning: HTTPS name was not attached." >&2
+fi
+echo "Test URL (give Gerhard this): https://$(odoo_test_host "$PROJECT_ROOT")/; stop it when done" >&2
 
 if [ "$USE_LOGFILE" = "true" ]; then
     rm -f "$LOG_FILE"
