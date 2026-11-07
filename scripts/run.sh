@@ -109,7 +109,7 @@ if [[ "${SOLOMON_HTTPS:-}" != none ]] && [[ -x "$HOME/work/sys-admin/bin/solomon
     "$HOME/work/sys-admin/bin/solomon-https" add "$(basename "$PROJECT_ROOT")" "$RUN_HTTP_PORT" \
         || echo "Warning: HTTPS name was not attached." >&2
 fi
-echo "Test URL (give Gerhard this): https://$(odoo_test_host "$PROJECT_ROOT")/; stop it when done" >&2
+echo "Test URL (give Gerhard this): https://$(odoo_test_host "$PROJECT_ROOT")/odoo; stop it when done" >&2
 
 if [ "$USE_LOGFILE" = "true" ]; then
     rm -f "$LOG_FILE"

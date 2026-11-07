@@ -44,7 +44,7 @@ creation allocates the slot with
 `odoo-worktree-ports assign PROJECT --root PATH --db DATABASE`. Read-only
 commands (`odoo-url`, `odoo-direct`, `odoo-lint`) never allocate; `odoo-run` and
 `odoo-test` repair a missing allocation before they start.
-Use `odoo-url` for user test links. It prints `https://<folder>.solomon/`.
+Use `odoo-url` for user test links. It prints `https://<folder>.solomon/odoo`.
 Localhost and loopback URLs are internal tool addresses only.
 
 A linked worktree with its own `.odoo` directory must receive an explicit

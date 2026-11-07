@@ -302,7 +302,7 @@ class WiringTests(PortsBase):
         done = self.run_cmd(root, "run.sh")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("FAKE-ODOO-STARTED", done.stdout)
-        self.assertIn("https://beta.solomon/", done.stderr)
+        self.assertIn("https://beta.solomon/odoo", done.stderr)
         conf = (root / ".odoo" / "odoo.conf").read_text()
         self.assertIn("http_port = 8097", conf)
         self.assertIn("gevent_port = 8597", conf)
@@ -622,7 +622,7 @@ class LinkedWorktreeTests(PortsBase):
                 ["bash", str(SCRIPTS / "url.sh")], cwd=wt,
                 env=env, text=True, capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual(done.stdout.splitlines()[0], "https://alpha-wt.solomon/")
+            self.assertEqual(done.stdout.splitlines()[0], "https://alpha-wt.solomon/odoo")
         self.assertEqual(allocation.read_bytes(), before)
         self.assertEqual(ports.checkout_ports(self.primary)[1] & {8096}, {8096})
 
