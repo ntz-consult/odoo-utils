@@ -84,7 +84,9 @@ Precedence:
    `search_count`, `fields_get`) must also pass that operation's policy for
    the model, so `exec` cannot bypass `unlink` or `write`.
 5. When `allow` comes from a model or field rule and the values contain x2many
-   command lists such as `[(2, 5)]`, the command falls back to `ask`. Tag-level
+   commands that create, update or delete related records (`0`, `1`, `2`, such as
+   `[(2, 5)]`), the command falls back to `ask`. Link and unlink commands (`3` to
+   `6`, such as adding a tag with `[(4, 7)]`) follow the model's rule. Tag-level
    `allow` is unaffected.
 
 The output `Policy:` line and the JSON `rule` key name the deciding rule.

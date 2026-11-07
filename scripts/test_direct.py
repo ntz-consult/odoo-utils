@@ -255,10 +255,13 @@ class ModelRuleTests(unittest.TestCase):
         with self.assertRaisesRegex(CLI.TargetError, "invalid policy"):
             CLI.resolve_policy(value, "production", "read")
 
-    def test_relational_commands_detected(self):
-        self.assertTrue(CLI.has_relational_commands({"tag_ids": [(4, 1)]}))
-        self.assertTrue(CLI.has_relational_commands({"line_ids": [[2, 5]]}))
-        self.assertFalse(CLI.has_relational_commands({"tag_ids": [1, 2], "name": "x"}))
+    def test_record_commands_detected(self):
+        self.assertTrue(CLI.has_record_commands({"line_ids": [[2, 5]]}))
+        self.assertTrue(CLI.has_record_commands({"tag_ids": [(0, 0, {"name": "New"})]}))
+        self.assertTrue(CLI.has_record_commands({"line_ids": [(1, 5, {"name": "x"})]}))
+        self.assertFalse(CLI.has_record_commands({"tag_ids": [(4, 1)]}))
+        self.assertFalse(CLI.has_record_commands({"tag_ids": [(3, 1), (5,), (6, 0, [1, 2])]}))
+        self.assertFalse(CLI.has_record_commands({"tag_ids": [1, 2], "name": "x"}))
 
 
 class MainPolicyTests(unittest.TestCase):
@@ -390,10 +393,16 @@ class AccessServiceTests(unittest.TestCase):
 
     def test_relational_rule_still_applies_to_service_rights(self):
         value = with_access()
-        args = CLI.build_parser().parse_args(["live", "write", "account.analytic.line", "[4]", "{'tag_ids': [(6, 0, [1])]}"])
+        args = CLI.build_parser().parse_args(["live", "write", "account.analytic.line", "[4]", "{'tag_ids': [(0, 0, {'name': 'New'})]}"])
         policy, source, _ = CLI.scoped_policy(value, args)
         self.assertEqual(policy, "ask")
         self.assertIn("relational commands", source)
+
+    def test_linking_existing_tags_follows_the_model_right(self):
+        value = with_access()
+        for tags in ("[(4, 7)]", "[(3, 7)]", "[(6, 0, [7, 8])]"):
+            args = CLI.build_parser().parse_args(["live", "write", "helpdesk.ticket", "[4]", f"{{'tag_ids': {tags}}}"])
+            self.assertEqual(CLI.scoped_policy(value, args)[0], "allow", tags)
 
     def test_paused_or_unknown_target_says_why(self):
         value = with_access()

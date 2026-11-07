@@ -212,11 +212,17 @@ def resolve_policy(config: dict, target_name: str, operation: str, **scope) -> s
     return resolve_rule(config, target_name, operation, **scope)[0]
 
 
-def has_relational_commands(values: dict) -> bool:
-    """True when any value is an x2many command list such as ``[(2, 5)]``."""
+# x2many commands that create (0), update (1) or delete (2) the related record. Link and unlink
+# commands (3-6) only change the relation, so they follow the parent model's right.
+RECORD_COMMANDS = {0, 1, 2}
+
+
+def has_record_commands(values: dict) -> bool:
+    """True when any x2many command list changes related records, such as ``[(2, 5)]``."""
     return any(
-        isinstance(value, (list, tuple)) and any(isinstance(item, (list, tuple)) for item in value)
-        for value in values.values()
+        isinstance(item, (list, tuple)) and item and item[0] in RECORD_COMMANDS
+        for value in values.values() if isinstance(value, (list, tuple))
+        for item in value
     )
 
 
@@ -228,7 +234,7 @@ def scoped_policy(config: dict, args: argparse.Namespace):
         config, args.target, args.operation,
         model=getattr(args, "model", None), method=getattr(args, "method", None), fields=fields,
     )
-    if policy == "allow" and ".models." in source and values and has_relational_commands(values):
+    if policy == "allow" and ".models." in source and values and has_record_commands(values):
         policy, source = "ask", f"{source} (relational commands need approval)"
     return policy, source, fields
 
