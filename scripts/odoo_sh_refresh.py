@@ -108,6 +108,15 @@ class Skip(Exception):
         self.result = result
 
 
+# Restore errors that are not errors here. Odoo.sh dumps set the column option pg_attver, which a
+# stock Postgres does not know; the statement fails and only that option is missing (2026-11-17).
+HARMLESS_RESTORE_ERRORS = ('ERROR:  unrecognized parameter "pg_attver"',)
+
+
+def unexpected_errors(lines):
+    return [line for line in lines if not any(known in line for known in HARMLESS_RESTORE_ERRORS)]
+
+
 def now():
     return dt.datetime.now(dt.timezone.utc)
 
@@ -419,9 +428,11 @@ class Refresh:
         after = self.database_oid()
         if not after or after == before:
             raise Failed("odoo-fresh", "%s was not recreated; see %s" % (self.db, log_file))
-        errors = [line for line in log_file.read_text(errors="replace").splitlines() if "ERROR:" in line]
-        self.status.update(restore_errors=len(errors))
-        log("odoo-fresh restored %s with %d error line(s)" % (self.db, len(errors)))
+        found = [line for line in log_file.read_text(errors="replace").splitlines() if "ERROR:" in line]
+        errors = unexpected_errors(found)
+        self.status.update(restore_errors=len(errors), restore_errors_known=len(found) - len(errors))
+        log("odoo-fresh restored %s with %d error line(s), %d of them known and harmless" % (
+            self.db, len(found), len(found) - len(errors)))
         return errors
 
     def neutralize(self):

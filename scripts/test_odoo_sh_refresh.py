@@ -11,7 +11,7 @@ from unittest.mock import patch
 import tempfile
 from pathlib import Path
 
-from scripts.odoo_sh_refresh import SAST, Failed, Refresh, check_config
+from scripts.odoo_sh_refresh import SAST, Failed, Refresh, check_config, unexpected_errors
 
 
 class WorktreeTargetTest(unittest.TestCase):
@@ -183,3 +183,15 @@ class ZipSourceTest(unittest.TestCase):
             self.assertEqual((target / 'ab/abc').read_text(), 'new')
             self.assertFalse((target / 'old/gone').exists())
             self.assertFalse((refresh.state / 'filestore.part').exists())
+
+
+class RestoreErrorsTest(unittest.TestCase):
+    def test_odoo_sh_column_option_is_not_an_error(self):
+        # Odoo.sh dumps set a column option that a newer local Postgres does not know (2026-11-17).
+        lines = ['ERROR:  unrecognized parameter "pg_attver"'] * 14 + [
+            'ERROR:  must be owner of extension vector', 'ERROR:  relation "x" does not exist']
+        self.assertEqual(unexpected_errors(lines), lines[14:])
+
+    def test_other_unrecognized_parameters_still_count(self):
+        lines = ['ERROR:  unrecognized parameter "fillfactor2"']
+        self.assertEqual(unexpected_errors(lines), lines)
