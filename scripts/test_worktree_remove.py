@@ -32,6 +32,7 @@ class WorktreeRemoveTests(unittest.TestCase):
             '#!/bin/sh\necho "pgrep $*" >> "$FAKE_LOG"\n'
             'if [ -f "$FAKE_PIDFILE" ]; then cat "$FAKE_PIDFILE"; rm -f "$FAKE_PIDFILE"; exit 0; fi\nexit 1\n')
         (fake / "port-tool").write_text('#!/bin/sh\necho "port-tool $*" >> "$FAKE_LOG"\n')
+        (fake / "solomon-https").write_text('#!/bin/sh\necho "solomon-https $*" >> "$FAKE_LOG"\n')
         for tool in fake.iterdir():
             tool.chmod(0o755)
         self.register = self.base / "ports.toml"
@@ -102,6 +103,15 @@ class WorktreeRemoveTests(unittest.TestCase):
         branches = subprocess.run(["git", "-C", str(self.main), "branch"], capture_output=True,
                                   text=True, env=self.env).stdout
         self.assertNotIn("feature", branches)
+
+    def test_removes_its_https_link_and_test_card(self):
+        done = self.remove("--yes", str(self.wt))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("solomon-https remove demo-feature", self.calls())
+
+    def test_dry_run_keeps_https_link(self):
+        self.assertEqual(self.remove("--dry-run", str(self.wt)).returncode, 0)
+        self.assertNotIn("solomon-https", self.calls())
 
     def test_ports_are_free_once_the_folder_is_gone(self):
         register = ports.load_register(self.register, required=True)

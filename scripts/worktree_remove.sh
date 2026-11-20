@@ -1,6 +1,8 @@
 #!/bin/bash
 # Remove a finished linked worktree completely: its Odoo process, database,
-# filestore, folder and branch. Nothing of the worktree remains.
+# filestore, folder, branch, port reservation and HTTPS link with its test card
+# (solomon-https remove <folder>; skipped when SOLOMON_HTTPS=none). Nothing of the
+# worktree remains.
 #
 # Usage:
 #   odoo-worktree-remove [--dry-run] [--yes] [--force] [--hook CMD] PATH
@@ -21,7 +23,7 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-usage() { sed -n '5,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '7,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { echo "odoo-worktree-remove: $*" >&2; exit 1; }
 
 DRY_RUN=false YES=false FORCE=false HOOK="${ODOO_WORKTREE_REMOVE_HOOK:-}" HOOK_SET=false TARGET=""
@@ -115,6 +117,7 @@ if [[ -n "$PIDS" ]]; then
 else
     echo "  Odoo:      not running"
 fi
+echo "  HTTPS:     https://$(basename "$ROOT").solomon/ and its test card (removed)"
 echo "  Hook:      ${HOOK:-none}"
 for problem in "${PROBLEMS[@]}"; do echo "  WORK AT RISK: $problem"; done
 if ((${#PROBLEMS[@]})) && [[ "$FORCE" != true ]]; then
@@ -202,6 +205,11 @@ if [[ -n "$DB" && -n "$HTTP" && "$PORT_TOOL" != none ]] && command -v "$PORT_TOO
 fi
 if [[ "$SHARED" == true ]]; then
     rm -f -- "$CONF" "${LOGS[@]}"
+fi
+
+HTTPS_TOOL="${SOLOMON_HTTPS_TOOL:-solomon-https}"
+if [[ "${SOLOMON_HTTPS:-}" != none ]] && command -v "$HTTPS_TOOL" >/dev/null 2>&1; then
+    "$HTTPS_TOOL" remove "$(basename "$ROOT")" || echo "Warning: HTTPS link was not removed." >&2
 fi
 
 if [[ -n "$HOOK" ]]; then

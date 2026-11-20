@@ -68,8 +68,9 @@ from a parent repository.
 
 When a worktree is finished, remove all of it: stop its server and release its
 port, drop its database, delete only its own filestore folder, delete the folder, Git
-metadata, cache config and log, then delete the merged branch. Nothing of a
-finished worktree may remain.
+metadata, cache config and log, delete the merged branch, then take its HTTPS link
+and test card off (`solomon-https remove <folder>`). Nothing of a finished worktree
+may remain.
 
 `odoo-worktree-remove` (shim in `~/.local/share/odoo/bin`) runs `scripts/worktree_remove.sh`. For a shared `.odoo` worktree it stops only the server using `~/.cache/odoo-utils/conf/<folder>.conf`, releases `odoo-<database>` through `port-tool`, and deletes that cache config and the worktree's logs.
 
