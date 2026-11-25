@@ -1,3 +1,5 @@
+Master agent instructions: `~/sys-admin/skills/MASTER_AGENTS.md`. Read it first; it wins on any conflict.
+
 # Odoo global commands
 
 ## Interaction and instruction portability
@@ -7,12 +9,7 @@ These owner instructions apply to every coding agent, regardless of provider or 
 - Keep `AGENTS.md` as the canonical instruction file. `CLAUDE.md` is only a compatibility symlink to `AGENTS.md`; never keep separate rules there.
 - Keep shared policies, skills, and workflows agent agnostic. Provider-specific launchers and configuration are adapters, not separate sources of behavioral rules. Do not require a named provider for ordinary work or review.
 - Provider-specific files are allowed only for technical wiring, such as the `CLAUDE.md` symlink or a skills folder that links to the shared skills. Anything about how we work (rules, permissions, access policy, approvals, workflows) lives only in `AGENTS.md` and the project's own shared configuration, for Odoo projects `.odoo/config.toml`. Never put such rules in provider files such as `.claude/settings.local.json`. The Odoo starting policy for every project is production read allow, and create, write, unlink and exec ask; any other grant is recorded in that project's `config.toml` and decisions.
-- Ask one question at a time, using the existing question-count convention when applicable.
-- Put every answer option in its own paragraph, beginning with a bold letter label such as **A.**, **B.**, **C.**, or **D.**
-- Leave a blank line between options. Never combine several options into one paragraph or put the question in a code block.
-- Mark one recommended option when a recommendation is useful. Use short, plain explanations.
-
-These instructions supersede older option-formatting examples and agent-specific wording. Read the shared `one-question-at-a-time` skill when available.
+- Questions to Gerhard follow the master, section 2. This file does not set another shape.
 
 
 Every `odoo-*` command resolves the current Git repository root and reads its
@@ -131,7 +128,7 @@ Do not keep either one. The master, section 3, is the rule.
 ## Port pools
 
 `scripts/ports.py` reads a port register (TOML; `$ODOO_PORTS_REGISTER`, default
-`~/Work/sys-admin/odoo/ports.toml`) that gives each project (`[project].name`)
+`~/sys-admin/odoo/ports.toml`) that gives each project (`[project].name`)
 its own non-overlapping pool: a main http port, worktree http ports, and test-port
 blocks. The second (gevent/websocket) port is `http + gevent_offset` and is written
 to `odoo.conf` as `gevent_port`. When a register exists:
