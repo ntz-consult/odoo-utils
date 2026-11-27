@@ -26,10 +26,10 @@ is for runs Gerhard asks for.
 
     [target]
     database = "ropeworx"                      # must equal database.name of the checkout's .odoo config
-    checkout = "~/Work/ropeworx"               # Odoo checkout with .odoo/
+    checkout = "${ODOO_PROJECTS}/ropeworx"         # Odoo checkout with .odoo/
     conf = ".odoo/odoo.conf"                   # relative to checkout; finds the running Odoo and the addons path
     report_url = "http://127.0.0.1:8097"         # PDF assets bypass the public proxy's basic auth
-    data_dir = "~/Work/ropeworx/.odoo/data"    # filestore lives in <data_dir>/filestore/<db>
+    data_dir = "${ODOO_PROJECTS}/ropeworx/.odoo/data"  # filestore lives in <data_dir>/filestore/<db>
     session = "ropeworx-main"                  # tmux session of the live Odoo (exact name), closed with it
     lock = "~/.cache/ropeworx-db-refresh.lock"
     state_dir = "~/.local/state/odoo-refresh/ropeworx"
@@ -47,7 +47,7 @@ is for runs Gerhard asks for.
     allowed_restore_errors = 1                 # psql ERROR lines odoo-fresh may print
     min_ratio = 0.9                            # row counts must be this share of the last good run
     count_tables = ["account_move", "sale_order"]  # 'table|where' counts only matching rows
-    neutralize_sql = "~/Work/sys-admin/bin/ropeworx-neutralize.sql"
+    neutralize_sql = "${SOLOMON_ADMIN}/odoo/refresh/ropeworx-neutralize.sql"
 
 With --zip PATH the backup comes from a zip downloaded from Odoo.sh (dump.sql and filestore/)
 instead of SSH; its time is read from the file name, the age limits do not apply and its
@@ -64,6 +64,7 @@ The status file is written on every exit, also for a bad config; exit code 1 mea
 
 import argparse
 import configparser
+import pwd
 import datetime as dt
 import fcntl
 import importlib.util
@@ -78,6 +79,9 @@ import time
 import tomllib
 import zipfile
 from pathlib import Path
+
+sys.path.insert(0, os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".config/solomon"))
+import solomon_paths  # one file says where everything lives
 
 _runtime_spec = importlib.util.spec_from_file_location('odoo_refresh_runtime', Path(__file__).with_name('config.py'))
 runtime_config = importlib.util.module_from_spec(_runtime_spec)
@@ -522,12 +526,21 @@ print('report.url verified: ' + params.get_param('report.url'))
             return
         target.mkdir(parents=True, exist_ok=True)
         if self.zip:
+            if not self.zip_filestore_files():
+                log("filestore skipped (the zip has no filestore files)")
+                return
             self.filestore_from_zip(target)
         else:
             self.rsync("%s:%s/" % (self.ssh_target, self.filestore_remote), "%s/" % target, "filestore",
                        extra=["--delete"])
         self.status["filestore_copied"] = today.strftime("%Y-%m-%d")
         log("filestore copied from %s" % (self.zip.name if self.zip else "Odoo.sh"))
+
+    def zip_filestore_files(self):
+        """File members under filestore/. An empty filestore/ directory is a no-filestore zip."""
+        with zipfile.ZipFile(self.zip) as archive:
+            return [name for name in archive.namelist()
+                    if name.startswith("filestore/") and not name.endswith("/")]
 
     def filestore_from_zip(self, target):
         """Unpack filestore/ from --zip next to the state, then mirror it into target (--delete)."""
@@ -642,7 +655,7 @@ def main():
                         help="allow a real run outside the night window; only when Gerhard asks for it")
     args = parser.parse_args()
     try:
-        config = tomllib.loads(path(args.config).read_text())
+        config = solomon_paths.expand_tree(tomllib.loads(path(args.config).read_text()))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         print("cannot read config %s: %s" % (args.config, exc), file=sys.stderr)
         sys.exit(1)

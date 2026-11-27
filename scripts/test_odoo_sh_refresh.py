@@ -184,6 +184,25 @@ class ZipSourceTest(unittest.TestCase):
             self.assertFalse((target / 'old/gone').exists())
             self.assertFalse((refresh.state / 'filestore.part').exists())
 
+    @patch('scripts.odoo_sh_refresh.log')
+    def test_a_zip_with_no_filestore_files_keeps_the_filestore(self, _log):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            archive = tmp / 'ntz-consult-ibcorr-main-29844790_2026-11-27_122416_test_nofs.zip'
+            with zipfile.ZipFile(archive, 'w') as z:
+                z.writestr('dump.sql', 'CREATE TABLE x ();\n')
+                z.writestr('filestore/', '')
+            refresh = self.make_refresh(tmp)
+            refresh.zip = archive
+            refresh.args.zip = str(archive)
+            target = refresh.data_dir / 'filestore' / 'ibcorr'
+            (target / 'old').mkdir(parents=True)
+            (target / 'old/kept').write_text('kept')
+            refresh.filestore()
+            self.assertEqual((target / 'old/kept').read_text(), 'kept')
+            self.assertNotIn('filestore_copied', refresh.status)
+
 
 class RestoreErrorsTest(unittest.TestCase):
     def test_odoo_sh_column_option_is_not_an_error(self):
