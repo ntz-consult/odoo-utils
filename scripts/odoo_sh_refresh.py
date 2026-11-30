@@ -95,9 +95,9 @@ KEYS = {
     "target": {"database", "checkout", "conf", "report_url", "data_dir", "session", "lock", "state_dir", "data_source", "after"},
     "run": {"fresh", "filestore", "filestore_days", "filestore_max_age_days", "min_free_gb", "min_backup_age_min",
             "max_backup_age_hours",
-            "allowed_restore_errors", "min_ratio", "count_tables", "neutralize_sql"},
+            "allowed_restore_errors", "min_ratio", "count_tables", "neutralize_sql", "skip_table_data"},
 }
-OPTIONAL = {"after", "filestore", "filestore_days", "filestore_max_age_days"}
+OPTIONAL = {"after", "filestore", "filestore_days", "filestore_max_age_days", "skip_table_data"}
 
 
 class Failed(Exception):
@@ -119,6 +119,49 @@ HARMLESS_RESTORE_ERRORS = ('ERROR:  unrecognized parameter "pg_attver"',)
 
 def unexpected_errors(lines):
     return [line for line in lines if not any(known in line for known in HARMLESS_RESTORE_ERRORS)]
+
+
+_COPY_LINE_RE = re.compile(rb"^COPY\s+([^\s(]+)\s*(?:\([^)]*\))?\s+FROM\s+stdin;\s*$")
+
+
+def _norm_table(name):
+    if isinstance(name, bytes):
+        name = name.decode("utf-8", errors="replace")
+    parts = [part.strip().strip('"').lower() for part in name.strip().split(".")]
+    return ".".join(parts[-2:]) if len(parts) >= 2 else f"public.{parts[0]}"
+
+
+def copy_dump(source, dest, skip_table_data=()):
+    """Stream SQL dump bytes from source to dest, omitting COPY data blocks for skipped tables.
+
+    Table schema, indexes, constraints, and sequences are preserved; only the COPY ... FROM stdin
+    payload (through the terminating '\\.' line) is dropped. Returns {normalized_table: skipped_rows}.
+    """
+    targets = {_norm_table(t) for t in skip_table_data if t and t.strip()}
+    if not targets:
+        shutil.copyfileobj(source, dest, 1024 * 1024)
+        return {}
+    skipped = {}
+    skipping = None
+    for line in source:
+        if skipping is not None:
+            if line in (b"\\.\n", b"\\.\r\n", b"\\."):
+                skipping = None
+            else:
+                skipped[skipping] += 1
+            continue
+        if line.startswith(b"COPY "):
+            match = _COPY_LINE_RE.match(line)
+            if match:
+                table = _norm_table(match.group(1))
+                if table in targets:
+                    skipping = table
+                    skipped.setdefault(table, 0)
+                    continue
+        dest.write(line)
+    if skipping is not None:
+        raise Failed("download", "unterminated COPY block while skipping %s" % skipping)
+    return skipped
 
 
 def now():
@@ -226,6 +269,7 @@ class Refresh:
         self.min_ratio = rules["min_ratio"]
         self.count_tables = rules["count_tables"]
         self.neutralize_sql = path(rules["neutralize_sql"])
+        self.skip_table_data = list(rules.get("skip_table_data", []))
         self.gz = self.state / "prod.sql.gz"
         self.dump = self.checkout / ".odoo" / "dump.sql"
         self.zip = path(self.args.zip) if getattr(self.args, "zip", None) else None
@@ -375,13 +419,16 @@ class Refresh:
         With --zip, unpack dump.sql from the zip instead."""
         self.step("download")
         sql_part = self.dump.with_suffix(".sql.part")
+        skip = getattr(self, "skip_table_data", ())
         if self.zip:
             with zipfile.ZipFile(self.zip) as archive, archive.open("dump.sql") as source, \
                     open(sql_part, "wb") as handle:
                 os.chmod(sql_part, 0o600)
-                shutil.copyfileobj(source, handle, 1024 * 1024)
+                skipped = copy_dump(source, handle, skip)
         else:
-            self.fetch_gz(sql_part)
+            skipped = self.fetch_gz(sql_part, skip)
+        for table, rows in sorted(skipped.items()):
+            log("skipped COPY data for %s (%d row(s))" % (table, rows))
         with open(sql_part, errors="replace") as handle:
             uses_vector = any("public.vector(" in line for line in handle)
         if uses_vector and not self.psql("select 1 from pg_extension where extname = 'vector'", "template1"):
@@ -391,7 +438,7 @@ class Refresh:
         os.replace(sql_part, self.dump)
         log("dump written to %s (%.0f MB)" % (self.dump, self.dump.stat().st_size / 1024 ** 2))
 
-    def fetch_gz(self, sql_part):
+    def fetch_gz(self, sql_part, skip_table_data=()):
         part = self.state / "prod.sql.gz.part"
         self.rsync("%s:%s" % (self.ssh_target, self.dump_remote), str(part), "download", extra=["--partial"])
         if part.stat().st_size != self.backup_size:
@@ -399,12 +446,22 @@ class Refresh:
         run(["gzip", "-t", str(part)], "download")
         os.chmod(part, 0o600)
         os.replace(part, self.gz)
+        skipped = {}
         with open(sql_part, "wb") as handle:
             os.chmod(sql_part, 0o600)
-            done = subprocess.run(["gunzip", "-c", str(self.gz)], stdout=handle)
-        if done.returncode:
+            if skip_table_data:
+                proc = subprocess.Popen(["gunzip", "-c", str(self.gz)], stdout=subprocess.PIPE)
+                try:
+                    skipped = copy_dump(proc.stdout, handle, skip_table_data)
+                finally:
+                    proc.stdout.close()
+                    rc = proc.wait()
+            else:
+                rc = subprocess.run(["gunzip", "-c", str(self.gz)], stdout=handle).returncode
+        if rc:
             sql_part.unlink(missing_ok=True)
-            raise Failed("download", "gunzip exited %d" % done.returncode)
+            raise Failed("download", "gunzip exited %d" % rc)
+        return skipped
 
     def stop(self):
         self.step("stop")

@@ -11,7 +11,7 @@ from unittest.mock import patch
 import tempfile
 from pathlib import Path
 
-from scripts.odoo_sh_refresh import SAST, Failed, Refresh, check_config, unexpected_errors
+from scripts.odoo_sh_refresh import SAST, Failed, Refresh, check_config, copy_dump, unexpected_errors
 
 
 class WorktreeTargetTest(unittest.TestCase):
@@ -214,3 +214,82 @@ class RestoreErrorsTest(unittest.TestCase):
     def test_other_unrecognized_parameters_still_count(self):
         lines = ['ERROR:  unrecognized parameter "fillfactor2"']
         self.assertEqual(unexpected_errors(lines), lines)
+
+
+class SkipTableDataTest(unittest.TestCase):
+    SAMPLE_DUMP = (
+        b"CREATE TABLE public.ibcorr_import_sage_raw (id integer);\n"
+        b"CREATE TABLE public.sale_order (id integer);\n"
+        b"COPY public.ibcorr_import_sage_raw (id) FROM stdin;\n"
+        b"1\n"
+        b"2\n"
+        b"3\n"
+        b"\\.\n"
+        b"COPY public.sale_order (id) FROM stdin;\n"
+        b"10\n"
+        b"\\.\n"
+        b"CREATE INDEX idx_sage_raw ON public.ibcorr_import_sage_raw (id);\n"
+    )
+
+    def test_copy_dump_drops_only_skipped_table_rows_and_keeps_schema(self):
+        import io
+        dest = io.BytesIO()
+        skipped = copy_dump(io.BytesIO(self.SAMPLE_DUMP), dest, ["public.ibcorr_import_sage_raw"])
+        out = dest.getvalue()
+        self.assertEqual(skipped, {"public.ibcorr_import_sage_raw": 3})
+        self.assertIn(b"CREATE TABLE public.ibcorr_import_sage_raw", out)
+        self.assertIn(b"CREATE INDEX idx_sage_raw", out)
+        self.assertNotIn(b"COPY public.ibcorr_import_sage_raw", out)
+        self.assertIn(b"COPY public.sale_order (id) FROM stdin;\n10\n\\.\n", out)
+
+    def test_copy_dump_handles_quoted_and_unqualified_names(self):
+        import io
+        quoted = self.SAMPLE_DUMP.replace(
+            b"COPY public.ibcorr_import_sage_raw", b'COPY "public"."ibcorr_import_sage_raw"'
+        )
+        dest = io.BytesIO()
+        skipped = copy_dump(io.BytesIO(quoted), dest, ["ibcorr_import_sage_raw"])
+        self.assertEqual(skipped, {"public.ibcorr_import_sage_raw": 3})
+        self.assertNotIn(b'COPY "public"."ibcorr_import_sage_raw"', dest.getvalue())
+
+    def test_copy_dump_empty_skip_passes_through_verbatim(self):
+        import io
+        dest = io.BytesIO()
+        skipped = copy_dump(io.BytesIO(self.SAMPLE_DUMP), dest, [])
+        self.assertEqual(skipped, {})
+        self.assertEqual(dest.getvalue(), self.SAMPLE_DUMP)
+
+    @patch("scripts.odoo_sh_refresh.log")
+    def test_zip_download_applies_skip_table_data(self, _log):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            archive = tmp / "ntz-consult-ibcorr-main-29844790_2026-11-30_000000_test.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("dump.sql", self.SAMPLE_DUMP)
+            refresh = Refresh.__new__(Refresh)
+            refresh.args = types.SimpleNamespace(zip=str(archive), with_filestore=False)
+            refresh.zip = archive
+            refresh.state = tmp / "state"
+            refresh.state.mkdir()
+            refresh.dump = tmp / "dump.sql"
+            refresh.db = "ibcorr"
+            refresh.skip_table_data = ["public.ibcorr_import_sage_raw"]
+            refresh.status = {}
+            refresh.step = lambda name: None
+            refresh.psql = lambda *a, **k: "1"
+            refresh.download()
+            out = refresh.dump.read_bytes()
+            self.assertNotIn(b"COPY public.ibcorr_import_sage_raw", out)
+            self.assertIn(b"COPY public.sale_order", out)
+
+    def test_skip_table_data_is_optional_in_config(self):
+        config = {
+            "source": {"ssh": 1, "key": 1, "dump": 1},
+            "target": {k: 1 for k in ("database", "checkout", "conf", "report_url", "data_dir", "session",
+                                      "lock", "state_dir", "data_source")},
+            "run": {k: 1 for k in ("fresh", "min_free_gb", "min_backup_age_min", "max_backup_age_hours",
+                                   "allowed_restore_errors", "min_ratio", "count_tables", "neutralize_sql",
+                                   "skip_table_data")},
+        }
+        check_config(config)
