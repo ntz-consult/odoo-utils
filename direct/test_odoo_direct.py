@@ -107,6 +107,34 @@ class Json2ClientTests(unittest.TestCase):
         self.assertEqual(self.client.create("res.partner", {"name": "Acme"}), 91)
 
     @patch("odoo_direct.urlopen")
+    def test_create_batch_sends_vals_list_and_context(self, mocked_open):
+        mocked_open.return_value = FakeResponse([91, 92])
+        ids = self.client.create_batch(
+            "res.partner",
+            [{"name": "A"}, {"name": "B"}],
+            context={"tracking_disable": True},
+        )
+        self.assertEqual(ids, [91, 92])
+        request = mocked_open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.odoo.com/json/2/res.partner/create")
+        self.assertEqual(
+            json.loads(request.data),
+            {"vals_list": [{"name": "A"}, {"name": "B"}], "context": {"tracking_disable": True}},
+        )
+
+    @patch("odoo_direct.urlopen")
+    def test_create_batch_rejects_mismatched_id_count(self, mocked_open):
+        mocked_open.return_value = FakeResponse([91])
+        with self.assertRaisesRegex(OdooError, "Expected 2 created IDs"):
+            self.client.create_batch("res.partner", [{"name": "A"}, {"name": "B"}])
+
+    def test_create_batch_rejects_empty_or_invalid_list(self):
+        with self.assertRaises(OdooError):
+            self.client.create_batch("res.partner", [])
+        with self.assertRaises(OdooError):
+            self.client.create_batch("res.partner", ["not-a-dict"])
+
+    @patch("odoo_direct.urlopen")
     def test_structured_unauthorized_response_raises_auth_error(self, mocked_open):
         body = json.dumps({"name": "Unauthorized", "message": "Invalid apikey"}).encode()
         mocked_open.side_effect = HTTPError(
@@ -194,6 +222,21 @@ class XmlRpcClientTests(unittest.TestCase):
 
         objects.execute_kw.assert_called_once_with(
             "legacy-db", 7, "secret-key", "res.partner", "write", [[4], {"name": "After"}], {}
+        )
+
+    @patch("odoo_direct.xmlrpc.client.ServerProxy")
+    def test_create_batch_sends_vals_list(self, server_proxy):
+        common = MagicMock()
+        common.authenticate.return_value = 7
+        objects = MagicMock()
+        objects.execute_kw.return_value = [10, 11]
+        server_proxy.side_effect = lambda url, **_kwargs: common if url.endswith("/common") else objects
+
+        ids = self.client.create_batch("res.partner", [{"name": "A"}, {"name": "B"}])
+
+        self.assertEqual(ids, [10, 11])
+        objects.execute_kw.assert_called_once_with(
+            "legacy-db", 7, "secret-key", "res.partner", "create", [[{"name": "A"}, {"name": "B"}]], {}
         )
 
     @patch("odoo_direct.xmlrpc.client.ServerProxy")

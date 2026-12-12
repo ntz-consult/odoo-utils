@@ -12,6 +12,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -29,8 +30,11 @@ from odoo_direct import (
 MAX_ROWS = 50
 MAX_CELL = 100
 COMMANDS = frozenset(
-    {"test", "search", "read", "search-read", "count", "fields", "exec", "create", "write", "unlink"}
+    {"test", "search", "read", "search-read", "count", "fields", "exec", "create", "write", "unlink", "batch"}
 )
+DEFAULT_BATCH_SIZE = 100
+DEFAULT_TIMEOUT = 30.0
+DEFAULT_BATCH_TIMEOUT = 120.0
 READ_COMMANDS = frozenset({"test", "search", "read", "search-read", "count", "fields"})
 POLICY_VALUES = {"allow": 0, "ask": 1, "deny": 2}
 POLICY_KEYS = frozenset({"read", "create", "write", "unlink", "exec"})
@@ -56,20 +60,79 @@ class TargetError(RuntimeError):
     """The requested target or command is incomplete or unsafe."""
 
 
-def parse_literal(raw: str, label: str, expected_type):
+def parse_payload_text(raw: str, label: str) -> str:
+    if raw == "@-":
+        return sys.stdin.read()
     if raw.startswith("@"):
         payload_path = Path(raw[1:])
         try:
-            raw = payload_path.read_text(encoding="utf-8")
+            return payload_path.read_text(encoding="utf-8")
         except OSError as exc:
             raise TargetError(f"Unable to read {label} payload file.") from exc
+    return raw
+
+
+def _parse_json_or_literal(text: str, label: str):
     try:
-        value = ast.literal_eval(raw)
-    except (SyntaxError, ValueError) as exc:
-        raise TargetError(f"Invalid {label}: provide a Python literal.") from exc
+        return json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            return ast.literal_eval(text)
+        except (SyntaxError, ValueError) as exc:
+            raise TargetError(f"Invalid {label}: provide JSON or a Python literal.") from exc
+
+
+def parse_literal(raw: str, label: str, expected_type):
+    text = parse_payload_text(raw, label)
+    value = _parse_json_or_literal(text, label)
     if not isinstance(value, expected_type):
         raise TargetError(f"Invalid {label}: expected {expected_type.__name__}.")
     return value
+
+
+def parse_batch_records(raw: str) -> list[dict]:
+    text = parse_payload_text(raw, "batch values").strip()
+    if not text:
+        raise TargetError("Invalid batch values: empty payload.")
+    if text.startswith("["):
+        records = _parse_json_or_literal(text, "batch values")
+        if not isinstance(records, list):
+            raise TargetError("Invalid batch values: expected a list of dicts.")
+    else:
+        records = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            item = _parse_json_or_literal(stripped, f"batch values line {lineno}")
+            records.append(item)
+    if not records or not all(isinstance(item, dict) for item in records):
+        raise TargetError("Invalid batch values: expected a non-empty list of dicts.")
+    return records
+
+
+def parse_batch_ids(raw: str) -> list[int]:
+    text = parse_payload_text(raw, "batch IDs").strip()
+    if not text:
+        raise TargetError("Invalid batch IDs: empty payload.")
+    if text.startswith("["):
+        ids = _parse_json_or_literal(text, "batch IDs")
+        if not isinstance(ids, list):
+            raise TargetError("Invalid batch IDs: expected a list of ints.")
+    else:
+        ids = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            item = _parse_json_or_literal(stripped, f"batch IDs line {lineno}")
+            if isinstance(item, list):
+                ids.extend(item)
+            else:
+                ids.append(item)
+    if not ids or not all(isinstance(item, int) and not isinstance(item, bool) for item in ids):
+        raise TargetError("Invalid batch IDs: expected a non-empty list of integers.")
+    return ids
 
 
 def resolve_git_root() -> Path:
@@ -228,20 +291,47 @@ def has_record_commands(values: dict) -> bool:
 
 def scoped_policy(config: dict, args: argparse.Namespace):
     """Resolve the policy for a parsed command. Returns ``(policy, source, fields)``."""
-    values = parse_literal(args.values, "values", dict) if args.command in FIELD_OPERATIONS else None
-    fields = sorted(values) if values else None
+    values = None
+    records = None
+    if args.command in FIELD_OPERATIONS:
+        values = parse_literal(args.values, "values", dict)
+        fields = sorted(values) if values else None
+    elif args.command == "batch" and args.batch_command == "create":
+        records = parse_batch_records(args.values)
+        args._parsed_records = records
+        fields = sorted({key for record in records for key in record}) or None
+    elif args.command == "batch" and args.batch_command == "write":
+        values = parse_literal(args.values, "values", dict)
+        args._parsed_values = values
+        fields = sorted(values) if values else None
+    else:
+        fields = None
     policy, source = resolve_rule(
         config, args.target, args.operation,
         model=getattr(args, "model", None), method=getattr(args, "method", None), fields=fields,
     )
-    if policy == "allow" and ".models." in source and values and has_record_commands(values):
+    has_rel = (values and has_record_commands(values)) or (
+        records and any(has_record_commands(record) for record in records)
+    )
+    if policy == "allow" and ".models." in source and has_rel:
         policy, source = "ask", f"{source} (relational commands need approval)"
     return policy, source, fields
 
 
+def write_audit_entry(entry: dict) -> None:
+    try:
+        path = resolve_git_root() / ".odoo" / AUDIT_LOG
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
+    except (OSError, TargetError) as exc:
+        print(f"Warning: audit log not written: {exc}", file=sys.stderr)
+
+
 def audit(args, label: str, target_config: dict, policy: str, source: str, fields, result) -> None:
     """Append one JSON line per executed change. Values are never logged."""
-    if args.operation == "read" or (isinstance(result, dict) and result.get("status") == "preview"):
+    if args.command == "batch" or args.operation == "read" or (
+        isinstance(result, dict) and result.get("status") == "preview"
+    ):
         return
     entry = {
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -257,12 +347,7 @@ def audit(args, label: str, target_config: dict, policy: str, source: str, field
         "confirmed": bool(getattr(args, "confirm", False)),
         "result_id": result.get("result") if args.operation == "create" and isinstance(result, dict) else None,
     }
-    try:
-        path = resolve_git_root() / ".odoo" / AUDIT_LOG
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
-    except (OSError, TargetError) as exc:
-        print(f"Warning: audit log not written: {exc}", file=sys.stderr)
+    write_audit_entry(entry)
 
 
 def ask_access(project: str) -> dict:
@@ -332,7 +417,7 @@ def require_target(config: dict, target_name: str) -> None:
     raise TargetError(f"Unknown target {target_name!r}. Declared targets: {declared}")
 
 
-def target_client(config: dict, target_name: str):
+def target_client(config: dict, target_name: str, timeout: float = DEFAULT_TIMEOUT):
     if not TARGET_NAME_RE.fullmatch(target_name):
         raise TargetError(f"Invalid target name: {target_name!r}")
     targets = config.get("targets")
@@ -365,7 +450,11 @@ def target_client(config: dict, target_name: str):
     if missing:
         detail = variable if "api_key" in missing else ", ".join(missing)
         raise TargetError(f"Target {target_name!r} is missing configuration: {detail}")
-    client = OdooDirect(config=resolved) if version >= 19 else OdooXmlRpc(config=resolved)
+    client = (
+        OdooDirect(config=resolved, timeout=timeout)
+        if version >= 19
+        else OdooXmlRpc(config=resolved, timeout=timeout)
+    )
     return client, resolved, target_name
 
 
@@ -416,7 +505,13 @@ def print_table(rows: list[dict]) -> None:
 
 
 def render_result(command: str, result) -> None:
-    if command == "fields" and isinstance(result, dict):
+    if command == "batch" and isinstance(result, dict):
+        summary = {key: value for key, value in result.items() if key not in ("ids", "chunks")}
+        if isinstance(result.get("ids"), list) and result["ids"]:
+            summary["first_id"] = result["ids"][0]
+            summary["last_id"] = result["ids"][-1]
+        print_table([summary])
+    elif command == "fields" and isinstance(result, dict):
         print_table([
             {
                 "field": name,
@@ -437,7 +532,198 @@ def render_result(command: str, result) -> None:
         print(result)
 
 
-def execute_command(client: OdooDirect, args: argparse.Namespace, policy: str = "ask"):
+def _load_checkpoint(path: Path, expected: dict, total: int) -> tuple[int, int, list[int]]:
+    if not path.exists():
+        return 0, 0, []
+    resumed_offset = 0
+    chunk_count = 0
+    prior_ids: list[int] = []
+    try:
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise TargetError(f"Unable to read checkpoint file {path}: {exc}") from exc
+    for lineno, line in enumerate(raw_lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            entry = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise TargetError(f"Corrupt checkpoint line {lineno} in {path}: {exc}") from exc
+        for key in ("target", "model", "operation", "method"):
+            if expected.get(key) is not None and entry.get(key) != expected.get(key):
+                raise TargetError(
+                    f"Checkpoint {path} belongs to {entry.get(key)!r} for {key}, expected {expected.get(key)!r}."
+                )
+        if entry.get("offset") != resumed_offset or not isinstance(entry.get("count"), int) or entry["count"] <= 0:
+            raise TargetError(
+                f"Checkpoint {path} line {lineno} has non-contiguous offset {entry.get('offset')!r} "
+                f"(expected {resumed_offset})."
+            )
+        resumed_offset += entry["count"]
+        chunk_count += 1
+        if isinstance(entry.get("ids"), list):
+            prior_ids.extend(entry["ids"])
+    if resumed_offset > total:
+        raise TargetError(f"Checkpoint {path} offset {resumed_offset} exceeds input size {total}.")
+    return resumed_offset, chunk_count, prior_ids
+
+
+def _append_checkpoint(path: Path, entry: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def execute_batch(
+    client: OdooDirect,
+    args: argparse.Namespace,
+    policy: str = "ask",
+    *,
+    label: str = "",
+    on_chunk=None,
+):
+    approved = policy == "allow" or getattr(args, "confirm", False)
+    if policy == "deny":
+        raise TargetError(f"The selected target denies {args.operation} operations.")
+    batch_size = args.batch_size
+    if batch_size < 1:
+        raise TargetError("Batch size must be at least 1.")
+
+    sub = args.batch_command
+    if sub == "create":
+        items = getattr(args, "_parsed_records", None)
+        if items is None:
+            items = parse_batch_records(args.values)
+        context = parse_literal(args.context, "context", dict) if args.context else None
+        fields = sorted({key for record in items for key in record})
+    elif sub == "write":
+        items = parse_batch_ids(args.ids)
+        values = getattr(args, "_parsed_values", None)
+        if values is None:
+            values = parse_literal(args.values, "values", dict)
+        fields = sorted(values)
+    elif sub == "unlink":
+        items = parse_batch_ids(args.ids)
+        fields = None
+    elif sub == "exec":
+        items = parse_batch_ids(args.ids)
+        kwargs = parse_literal(args.kwargs, "keyword arguments", dict)
+        context = parse_literal(args.context, "context", dict) if args.context else None
+        fields = None
+    else:
+        raise TargetError(f"Unknown batch command: {sub!r}")
+
+    total = len(items)
+    num_batches = (total + batch_size - 1) // batch_size
+    preview = {
+        "status": "preview",
+        "operation": args.operation,
+        "batch_command": sub,
+        "model": args.model,
+        "count": total,
+        "batch_size": batch_size,
+        "batches": num_batches,
+    }
+    if fields is not None:
+        preview["fields"] = fields
+    if sub == "exec":
+        preview["method"] = args.method
+        preview["context"] = context or {}
+        preview["kwargs"] = kwargs
+    if not approved:
+        if not args.json:
+            print_table([preview])
+            print("No changes made. Re-run with --confirm only after explicit user approval.")
+        return preview
+
+    ckpt_path = Path(args.checkpoint) if getattr(args, "checkpoint", None) else None
+    ckpt_meta = {
+        "target": label or args.target,
+        "model": args.model,
+        "operation": args.operation,
+        "method": getattr(args, "method", None),
+    }
+    resumed = 0
+    chunk_index = 0
+    all_ids: list[int] = []
+    if ckpt_path is not None:
+        resumed, chunk_index, all_ids = _load_checkpoint(ckpt_path, ckpt_meta, total)
+
+    chunks_summary = []
+    processed = 0
+    t_total = time.monotonic()
+
+    for offset in range(resumed, total, batch_size):
+        chunk = items[offset : offset + batch_size]
+        t0 = time.monotonic()
+        try:
+            if sub == "create":
+                created_ids = client.create_batch(args.model, chunk, context=context)
+                chunk_ids = created_ids
+                all_ids.extend(created_ids)
+            elif sub == "write":
+                client.write(args.model, chunk, values)
+                chunk_ids = chunk
+            elif sub == "unlink":
+                client.unlink(args.model, chunk)
+                chunk_ids = chunk
+            else:
+                client.call(args.model, args.method, ids=chunk, context=context, **kwargs)
+                chunk_ids = chunk
+        except (OdooError, TargetError) as exc:
+            raise type(exc)(
+                f"Batch {chunk_index} failed at offset {offset} ({resumed + processed}/{total} completed): {exc}"
+            ) from exc
+        elapsed = round(time.monotonic() - t0, 4)
+        processed += len(chunk)
+        chunk_info = {"chunk": chunk_index, "offset": offset, "count": len(chunk), "elapsed_s": elapsed}
+        chunks_summary.append(chunk_info)
+        if on_chunk is not None:
+            on_chunk(chunk_info, chunk_ids)
+        if ckpt_path is not None:
+            ckpt_entry = {**ckpt_meta, **chunk_info}
+            if sub == "create":
+                ckpt_entry["ids"] = chunk_ids
+            _append_checkpoint(ckpt_path, ckpt_entry)
+        if not args.json:
+            print(
+                f"Batch {chunk_index + 1}: offset={offset} count={len(chunk)} "
+                f"elapsed={elapsed:.2f}s ({resumed + processed}/{total})",
+                file=sys.stderr,
+                flush=True,
+            )
+        chunk_index += 1
+
+    total_elapsed = round(time.monotonic() - t_total, 4)
+    rate = round(processed / total_elapsed, 2) if total_elapsed > 0 and processed > 0 else 0.0
+    summary = {
+        "status": "ok",
+        "operation": args.operation,
+        "batch_command": sub,
+        "model": args.model,
+        "total": total,
+        "resumed": resumed,
+        "processed": processed,
+        "batch_size": batch_size,
+        "batches": len(chunks_summary),
+        "elapsed_s": total_elapsed,
+        "records_per_sec": rate,
+        "chunks": chunks_summary,
+    }
+    if sub == "create":
+        summary["created"] = processed
+        summary["ids"] = all_ids
+    elif sub == "exec":
+        summary["method"] = args.method
+    return summary
+
+
+def execute_command(client: OdooDirect, args: argparse.Namespace, policy: str = "ask", *, label: str = "", on_chunk=None):
+    if args.command == "batch":
+        return execute_batch(client, args, policy, label=label, on_chunk=on_chunk)
     approved = policy == "allow" or getattr(args, "confirm", False)
     if policy == "deny":
         raise TargetError(f"The selected target denies {args.operation} operations.")
@@ -543,11 +829,17 @@ def build_parser() -> argparse.ArgumentParser:
         description="Deterministic Odoo model access to a named target from .odoo/config.toml.",
     )
     parser.add_argument("--json", action="store_true", help="Emit one machine-readable JSON object")
+    parser.add_argument("--timeout", type=float, default=None, help="HTTP request timeout in seconds")
     parser.add_argument("target", help="Target name declared in .odoo/config.toml")
     subparsers = parser.add_subparsers(dest="command", required=True)
     def add_read_approval(command_parser):
         command_parser.add_argument("--confirm", action="store_true")
         command_parser.set_defaults(operation="read")
+    def add_batch_common(command_parser):
+        command_parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+        command_parser.add_argument("--checkpoint", help="JSONL file to record completed chunks for resume")
+        command_parser.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
+        command_parser.add_argument("--confirm", action="store_true")
 
     test = subparsers.add_parser("test", help="Verify the selected connection and Odoo version")
     add_read_approval(test)
@@ -598,6 +890,34 @@ def build_parser() -> argparse.ArgumentParser:
     unlink.add_argument("ids")
     unlink.add_argument("--confirm", action="store_true")
     unlink.set_defaults(operation="unlink")
+
+    batch = subparsers.add_parser("batch", help="Chunked create, write, unlink, or exec with optional checkpointing")
+    batch_sub = batch.add_subparsers(dest="batch_command", required=True)
+    b_create = batch_sub.add_parser("create", help="Create records in chunks from JSON, JSONL, @file, or @-")
+    b_create.add_argument("model")
+    b_create.add_argument("values")
+    b_create.add_argument("--context")
+    add_batch_common(b_create)
+    b_create.set_defaults(operation="create")
+    b_write = batch_sub.add_parser("write", help="Write one values dict across chunked IDs")
+    b_write.add_argument("model")
+    b_write.add_argument("ids")
+    b_write.add_argument("values")
+    add_batch_common(b_write)
+    b_write.set_defaults(operation="write")
+    b_unlink = batch_sub.add_parser("unlink", help="Unlink records in chunks")
+    b_unlink.add_argument("model")
+    b_unlink.add_argument("ids")
+    add_batch_common(b_unlink)
+    b_unlink.set_defaults(operation="unlink")
+    b_exec = batch_sub.add_parser("exec", help="Call a model method on chunked IDs")
+    b_exec.add_argument("model")
+    b_exec.add_argument("method")
+    b_exec.add_argument("ids")
+    b_exec.add_argument("--context")
+    b_exec.add_argument("--kwargs", default="{}")
+    add_batch_common(b_exec)
+    b_exec.set_defaults(operation="exec")
     return parser
 
 
@@ -618,7 +938,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.target not in (config.get("targets") or {}):
         add_access_targets(config)
         require_target(config, args.target)
-    client, target_config, label = target_client(config, args.target)
+    timeout = args.timeout if args.timeout is not None else (
+        DEFAULT_BATCH_TIMEOUT if args.command == "batch" else DEFAULT_TIMEOUT
+    )
+    if timeout <= 0:
+        raise TargetError("Timeout must be greater than 0.")
+    client, target_config, label = target_client(config, args.target, timeout=timeout)
     policy, source, fields = scoped_policy(config, args)
     endpoint = urlsplit(target_config["url"]).netloc or "invalid-host"
     if not args.json:
@@ -626,7 +951,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Database: {target_config['database']}")
         print(f"Endpoint: {endpoint}", flush=True)
         print(f"Policy: {args.operation}={policy} ({source})", flush=True)
-    result = execute_command(client, args, policy)
+
+    def audit_chunk(chunk_info: dict, chunk_ids: list[int]) -> None:
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "target": label,
+            "database": target_config["database"],
+            "operation": args.operation,
+            "batch": chunk_info["chunk"],
+            "offset": chunk_info["offset"],
+            "count": chunk_info["count"],
+            "model": getattr(args, "model", None),
+            "method": getattr(args, "method", None),
+            "fields": fields,
+            "policy": policy,
+            "rule": source,
+            "confirmed": bool(getattr(args, "confirm", False)),
+            "result_ids_count": len(chunk_ids) if args.operation == "create" else None,
+        }
+        write_audit_entry(entry)
+
+    result = execute_command(
+        client, args, policy, label=label, on_chunk=audit_chunk if args.command == "batch" else None
+    )
     audit(args, label, target_config, policy, source, fields, result)
     if args.json:
         print(json.dumps({

@@ -8,6 +8,7 @@ configured Git repository.
 odoo-direct targets
 odoo-direct local test
 odoo-direct production search-read res.company "[]" "['name']"
+odoo-direct local batch create account.move @entries.jsonl --batch-size 250 --checkpoint ckpt.jsonl
 ```
 
 The repository owns two files:

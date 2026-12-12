@@ -230,6 +230,14 @@ class OdooDirect:
             raise OdooError(f"Expected one created ID, got {result!r}")
         return result[0]
 
+    def create_batch(self, model, vals_list, *, context=None):
+        if not isinstance(vals_list, list) or not vals_list or not all(isinstance(v, dict) for v in vals_list):
+            raise OdooConfigError("vals_list must be a non-empty list of dicts")
+        result = self.call(model, "create", context=context, vals_list=vals_list)
+        if not isinstance(result, list) or len(result) != len(vals_list):
+            raise OdooError(f"Expected {len(vals_list)} created IDs, got {result!r}")
+        return result
+
     def write(self, model, ids, vals):
         return self.call(model, "write", ids=ids, vals=vals)
 
@@ -357,6 +365,14 @@ class OdooXmlRpc:
 
     def create(self, model, vals):
         return self.call(model, "create", ids=vals)
+
+    def create_batch(self, model, vals_list, *, context=None):
+        if not isinstance(vals_list, list) or not vals_list or not all(isinstance(v, dict) for v in vals_list):
+            raise OdooConfigError("vals_list must be a non-empty list of dicts")
+        result = self.call(model, "create", ids=vals_list, context=context)
+        if not isinstance(result, list) or len(result) != len(vals_list):
+            raise OdooError(f"Expected {len(vals_list)} created IDs, got {result!r}")
+        return result
 
     def write(self, model, ids, vals):
         return self.call(model, "write", ids=ids, **{"vals": vals})

@@ -461,5 +461,185 @@ class AccessServiceTests(unittest.TestCase):
                                            "credentials": "paused on the access page"})
         self.assertNotIn("service-key", output.getvalue())
 
+
+class BatchTests(unittest.TestCase):
+    def run_batch(self, value, argv, client=None):
+        if client is None:
+            client = MagicMock()
+            client.create_batch.side_effect = lambda model, chunk, context=None: list(range(100, 100 + len(chunk)))
+            client.write.return_value = True
+            client.unlink.return_value = True
+            client.call.return_value = True
+        target = {"url": "https://example.odoo.com", "database": "live", "api_key": "k", "odoo_version": 19}
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / ".odoo").mkdir()
+            env = {"ODOO_DIRECT_PROJECT_ROOT": root}
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(CLI, "load_project_config", return_value=value), \
+                    patch.object(CLI, "target_client", return_value=(client, target, "upgrade-19")), \
+                    redirect_stdout(io.StringIO()) as output:
+                CLI.main(["--json", *argv])
+            log = Path(root) / ".odoo" / CLI.AUDIT_LOG
+            lines = log.read_text().splitlines() if log.exists() else []
+        return client, json.loads(output.getvalue()), lines
+
+    def test_batch_create_chunks_jsonl_and_audits_without_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = Path(tmp) / "records.jsonl"
+            payload.write_text(
+                "\n".join(json.dumps({"name": f"Secret-{i}"}) for i in range(5)) + "\n",
+                encoding="utf-8",
+            )
+            client = MagicMock()
+            next_id = iter(range(10, 15))
+            client.create_batch.side_effect = lambda m, chunk, context=None: [next(next_id) for _ in chunk]
+            client, out, lines = self.run_batch(
+                config(),
+                ["upgrade-19", "batch", "create", "res.partner", f"@{payload}", "--batch-size", "2"],
+                client=client,
+            )
+        self.assertEqual(client.create_batch.call_count, 3)
+        self.assertEqual(out["result"]["created"], 5)
+        self.assertEqual(out["result"]["ids"], [10, 11, 12, 13, 14])
+        self.assertEqual(out["result"]["batches"], 3)
+        self.assertEqual(len(lines), 3)
+        self.assertNotIn("Secret-", "\n".join(lines))
+
+    def test_batch_create_checks_field_and_relational_rules_across_all_records(self):
+        client = MagicMock()
+        records = json.dumps([{"name": "OK"}, {"name": "Risky", "stage_id": 2}])
+        client, out, lines = self.run_batch(
+            scoped(),
+            ["production", "batch", "create", "helpdesk.ticket", records],
+            client=client,
+        )
+        client.create_batch.assert_not_called()
+        self.assertEqual(out["policy"], "ask")
+        self.assertEqual(out["result"]["status"], "preview")
+        self.assertEqual(lines, [])
+
+        rel_records = json.dumps([{"name": "OK"}, {"name": "Rel", "tag_ids": [[0, 0, {"name": "New"}]]}])
+        client2 = MagicMock()
+        client2, out2, _ = self.run_batch(
+            scoped(),
+            ["production", "batch", "create", "helpdesk.ticket", rel_records],
+            client=client2,
+        )
+        client2.create_batch.assert_not_called()
+        self.assertEqual(out2["policy"], "ask")
+        self.assertIn("relational commands", out2["rule"])
+
+    def test_batch_create_deny_blocks_before_calling_odoo(self):
+        value = config()
+        value["targets"]["upgrade-19"]["tags"] = ["develop", "locked"]
+        client = MagicMock()
+        with self.assertRaisesRegex(CLI.TargetError, "denies create"):
+            self.run_batch(
+                value,
+                ["upgrade-19", "batch", "create", "res.partner", '[{"name": "A"}]'],
+                client=client,
+            )
+        client.create_batch.assert_not_called()
+
+    def test_batch_create_checkpoint_resumes_after_partial_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = Path(tmp) / "records.json"
+            payload.write_text(json.dumps([{"name": f"R{i}"} for i in range(5)]), encoding="utf-8")
+            ckpt = Path(tmp) / "ckpt.jsonl"
+
+            client1 = MagicMock()
+            calls = []
+
+            def flaky_create(model, chunk, context=None):
+                calls.append(len(chunk))
+                if len(calls) == 2:
+                    raise CLI.OdooError("boom on chunk 2")
+                return [100 + i for i in range(len(chunk))]
+
+            client1.create_batch.side_effect = flaky_create
+            with self.assertRaisesRegex(CLI.OdooError, "boom on chunk 2"):
+                self.run_batch(
+                    config(),
+                    [
+                        "upgrade-19", "batch", "create", "res.partner", f"@{payload}",
+                        "--batch-size", "2", "--checkpoint", str(ckpt),
+                    ],
+                    client=client1,
+                )
+            self.assertEqual(len(ckpt.read_text().splitlines()), 1)
+
+            client2 = MagicMock()
+            seq = iter([200, 201, 202])
+            client2.create_batch.side_effect = lambda m, chunk, context=None: [next(seq) for _ in chunk]
+            client2, out, _ = self.run_batch(
+                config(),
+                [
+                    "upgrade-19", "batch", "create", "res.partner", f"@{payload}",
+                    "--batch-size", "2", "--checkpoint", str(ckpt),
+                ],
+                client=client2,
+            )
+            self.assertEqual(client2.create_batch.call_count, 2)
+            self.assertEqual(out["result"]["resumed"], 2)
+            self.assertEqual(out["result"]["created"], 3)
+            self.assertEqual(out["result"]["ids"], [100, 101, 200, 201, 202])
+
+            with self.assertRaisesRegex(CLI.TargetError, "belongs to 'res.partner' for model"):
+                self.run_batch(
+                    config(),
+                    [
+                        "upgrade-19", "batch", "create", "account.move", f"@{payload}",
+                        "--batch-size", "2", "--checkpoint", str(ckpt),
+                    ],
+                )
+
+    def test_batch_exec_enforces_exec_aliases_and_chunks(self):
+        value = scoped()
+        value["tags"]["production"]["models"]["helpdesk.ticket"]["exec"] = "allow"
+        value["tags"]["production"]["models"]["helpdesk.ticket"]["methods"]["unlink"] = "allow"
+        client = MagicMock()
+        client, out, _ = self.run_batch(
+            value,
+            ["production", "batch", "exec", "helpdesk.ticket", "unlink", "[1, 2, 3]", "--batch-size", "2"],
+            client=client,
+        )
+        client.call.assert_not_called()
+        self.assertEqual(out["policy"], "ask")
+        self.assertIn("via exec unlink", out["rule"])
+
+        client2 = MagicMock()
+        client2.call.return_value = True
+        client2, out2, lines = self.run_batch(
+            config(),
+            ["upgrade-19", "batch", "exec", "account.move", "action_post", "[1, 2, 3, 4, 5]", "--batch-size", "2", "--confirm"],
+            client=client2,
+        )
+        self.assertEqual(client2.call.call_count, 3)
+        self.assertEqual(out2["result"]["processed"], 5)
+        self.assertEqual(len(lines), 3)
+
+    def test_batch_unlink_and_write_chunk_ids(self):
+        client = MagicMock()
+        client.unlink.return_value = True
+        client, out, lines = self.run_batch(
+            config(),
+            ["upgrade-19", "batch", "unlink", "res.partner", "[1, 2, 3]", "--batch-size", "2", "--confirm"],
+            client=client,
+        )
+        self.assertEqual(client.unlink.call_count, 2)
+        self.assertEqual(out["result"]["processed"], 3)
+        self.assertEqual(len(lines), 2)
+
+        client2 = MagicMock()
+        client2.write.return_value = True
+        client2, out2, lines2 = self.run_batch(
+            config(),
+            ["upgrade-19", "batch", "write", "res.partner", "[1, 2, 3]", '{"active": false}', "--batch-size", "2"],
+            client=client2,
+        )
+        self.assertEqual(client2.write.call_count, 2)
+        self.assertEqual(out2["result"]["processed"], 3)
+        self.assertEqual(len(lines2), 2)
+
 if __name__ == "__main__":
     unittest.main()

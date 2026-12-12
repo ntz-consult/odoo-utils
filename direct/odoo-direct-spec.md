@@ -94,6 +94,19 @@ Older odoo-direct versions ignore `models`, so a loosening rule fails closed
 (the tag policy applies) but a tightening rule is ignored there; impose hard
 denies with an extra tag until every machine runs this version.
 
+### Batch operations
+
+`odoo-direct <target> batch <create|write|unlink|exec> ...` runs chunked requests
+(`--batch-size`, default 100; `--timeout`, default 120s) under the exact same
+policy, model, field, relational-command, and `exec`-alias rules as the single
+commands. Inputs accept inline JSON or Python literals, `@path` (JSON array or
+JSONL), or `@-` (stdin). For `batch create`, touched fields and relational
+commands are checked across every record in the payload before any request is
+sent. Each completed chunk appends one line to `.odoo/odoo-direct-audit.log`
+(without values) and, when `--checkpoint PATH` is set, flushes and fsyncs one
+JSONL progress line so an interrupted run resumes at the next offset without
+duplicating completed chunks.
+
 ### Audit log
 
 Every executed `create`, `write`, `unlink`, or `exec` (allowed or confirmed)
