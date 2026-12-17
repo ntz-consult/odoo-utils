@@ -21,6 +21,52 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/common.sh"
 
+APPROVED_NOTE=""
+RAW_ARGS=("$@")
+BROAD_RUN_LOG="${ODOO_BROAD_RUN_LOG:-$HOME/.local/state/odoo-utils/broad-runs.log}"
+
+log_broad_run() {
+    local kind="$1"
+    mkdir -p "$(dirname "$BROAD_RUN_LOG")" 2>/dev/null || true
+    printf '%s user=%s cwd=%s db=%s tool=odoo-install kind="%s" approval="%s" args="%s"\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${USER:-unknown}" "$PWD" "${DB_NAME:-unknown}" \
+        "$kind" "$APPROVED_NOTE" "${RAW_ARGS[*]}" >> "$BROAD_RUN_LOG" 2>/dev/null || true
+}
+
+require_broad_approval() {
+    local kind="$1"
+    if [[ -n "$APPROVED_NOTE" && ${#APPROVED_NOTE} -ge 4 ]]; then
+        log_broad_run "$kind"
+        return 0
+    fi
+    echo "Error: Refused bulk module operation ($kind)." >&2
+    echo "Rule: Update or install only changed modules (odoo/rules/AGENTS.md, \"Test and migration scope\")." >&2
+    echo "Use: odoo-install --update <module> (or --install <module>). Ask Gerhard before running bulk updates." >&2
+    exit 2
+}
+
+get_module_version() {
+    local module="$1"
+    PGPASSWORD="${DB_PASSWORD:-}" psql -h "${DB_HOST:-localhost}" -p "${DB_PORT:-5432}" -U "${DB_USER:-odoo}" -d "$DB_NAME" -t -c "SELECT latest_version FROM ir_module_module WHERE name = '$module';" 2>/dev/null | tr -d ' '
+}
+
+print_pending_migrations() {
+    local module="$1"
+    local mig_dir="$ADDONS_PATH/$module/migrations"
+    if [ -d "$mig_dir" ]; then
+        local scripts
+        scripts=$(find "$mig_dir" -type f -name "*.py" 2>/dev/null | sort)
+        if [ -n "$scripts" ]; then
+            local installed_ver
+            installed_ver=$(get_module_version "$module")
+            local count
+            count=$(printf '%s\n' "$scripts" | wc -l | tr -d ' ')
+            echo "Migration preflight: $module (installed=${installed_ver:-unknown}) has $count migration script(s):"
+            printf '%s\n' "$scripts" | sed 's/^/  - /'
+        fi
+    fi
+}
+
 get_module_state() {
     local module="$1"
     PGPASSWORD="${DB_PASSWORD:-}" psql -h "${DB_HOST:-localhost}" -p "${DB_PORT:-5432}" -U "${DB_USER:-odoo}" -d "$DB_NAME" -t -c "SELECT state FROM ir_module_module WHERE name = '$module';" 2>/dev/null | tr -d ' '
@@ -100,6 +146,12 @@ uninstall_single_module() {
 update_single_module() {
     local module="$1"
 
+    case ",$module," in
+        *,all,*|*,base,*)
+            require_broad_approval "bulk module update: --update $module"
+            ;;
+    esac
+
     if ! module_exists_in_folder "$module"; then
         echo "Error: Module '$module' not found in $ADDONS_PATH"
         exit 1
@@ -111,6 +163,7 @@ update_single_module() {
         exit 1
     fi
 
+    print_pending_migrations "$module"
     echo "Updating module: $module"
     echo "--------------------------------------------------------------------------------"
     "$ODOO_BIN" -c "$CONF_FILE" -u "$module" --stop-after-init
@@ -119,6 +172,7 @@ update_single_module() {
 }
 
 install_all_uninstalled() {
+    require_broad_approval "install all uninstalled modules: --all"
     MODULES_LIST=$(get_all_modules "$ADDONS_PATH")
 
     TO_INSTALL=""
@@ -151,6 +205,7 @@ install_all_uninstalled() {
 }
 
 update_all_modules() {
+    require_broad_approval "update all installed custom modules: --update-all"
     MODULES_LIST=$(get_all_modules "$ADDONS_PATH")
 
     TO_UPDATE=""
@@ -240,6 +295,14 @@ while [ $# -gt 0 ]; do
         --update-all)
             ACTION="update-all"
             shift
+            ;;
+        --approved)
+            if [ $# -lt 2 ]; then
+                echo "Error: --approved requires Gerhard's approval note" >&2
+                exit 2
+            fi
+            APPROVED_NOTE="$2"
+            shift 2
             ;;
         -h|--help)
             show_usage

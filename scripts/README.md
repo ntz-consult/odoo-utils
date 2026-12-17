@@ -5,7 +5,8 @@ Run commands from any directory inside a configured Git repository:
 ```bash
 odoo-init-env
 odoo-run
-odoo-test --test MODULE
+odoo-test --list-tests MODULE
+odoo-test --test MODULE file.py:Class.test_method
 odoo-install --update MODULE
 odoo-fresh
 odoo-direct targets

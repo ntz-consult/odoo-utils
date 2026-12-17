@@ -5,10 +5,10 @@
 # Usage:
 #   odoo-test --list                        # List all installed modules
 #   odoo-test --list-tests <mod> [file]    # List test files and classes
-#   odoo-test --test <mod> [file:class.test]   # Run Python tests
-#   odoo-test --testall                     # Run all Python tests for all modules
-#   odoo-test --test-js [mod]               # Run JS unit tests (fast, no module update)
-#   odoo-test --test-js-all                 # Run JS unit tests for all modules (full suite)
+#   odoo-test --test <mod> <file[:Class[.method]]>  # Run targeted Python tests
+#   odoo-test --test-js <mod> <file.test.js>        # Run targeted JS unit test (fast, no module update)
+#   odoo-test --testall                             # Run all Python tests (requires Gerhard's approval)
+#   odoo-test --test-js-all                         # Run full JS desktop suite (requires Gerhard's approval)
 #   odoo-test --log [filename]              # Log output to file
 #   odoo-test --path <directory>            # Custom module discovery path and explicit Odoo addons path override
 #   odoo-test --agent                       # Suppress wrapper output for AI agents
@@ -48,11 +48,11 @@ usage() {
     echo "Options:"
     echo "  --path <directory>             Custom module discovery path and explicit Odoo addons path override"
     echo "  --list                       List all installed modules"
-    echo "  --list-tests <mod> [file]    List Python test files and classes"
-    echo "  --test <mod> [file:class.test] Run Python tests"
-    echo "  --testall                    Run all Python tests for all modules"
-    echo "  --test-js [mod]              Run JS unit tests for project module(s)"
-    echo "  --test-js-all                Run JS unit tests for all modules"
+    echo "  --list-tests <mod> [file]       List Python test files and classes"
+    echo "  --test <mod> <file:Class.test>  Run targeted Python tests (whole-module requires approval)"
+    echo "  --testall                       Run all Python tests for all modules (requires approval)"
+    echo "  --test-js <mod> <file.test.js>  Run targeted JS unit test (broader runs require approval)"
+    echo "  --test-js-all                   Run JS unit tests for all modules (requires approval)"
     echo "  --log [filename]              Log output to file (default: utils/${DB_NAME}_test.log)"
     echo "  --agent                        Suppress wrapper output for AI agents"
     echo "  --conf <file.conf>            Use custom config file"
@@ -72,18 +72,15 @@ usage() {
     echo "Available modules: $ALL_MODULES"
     echo ""
     echo "Examples:"
-    echo "  $0 --list-tests mymodule                          # Show all files and classes"
-    echo "  $0 --list-tests mymodule test_unit.py           # Show classes in file"
-    echo "  $0 --test mymodule                               # Run all Python tests in module"
-    echo "  $0 --test mymodule TestClass                    # Run all tests in class"
-    echo "  $0 --test mymodule test_unit.py:TestClass         # Run tests in specific class"
-    echo "  $0 --test mymodule test_unit.py:TestClass.test_001 # Run specific test"
-    echo "  $0 --test-js                                   # Run JS unit tests (project modules only)"
-    echo "  $0 --test-js mymodule                          # Run JS unit tests for one module"
-    echo "  $0 --test-js-all                               # Run JS unit tests for all modules (full suite, SLOW)"
-    echo "  $0 --test mymodule --agent                     # Run tests, suppress wrapper output"
-    echo "  $0 --test mymodule --upgrade                   # Upgrade module before running tests"
-    echo "  $0 --test mymodule --test-http-port 9096       # Run tests on a dedicated HTTP port"
+    echo "  $0 --list-tests mymodule                            # Show all files and classes"
+    echo "  $0 --list-tests mymodule test_unit.py               # Show classes and methods in file"
+    echo "  $0 --test mymodule test_unit.py:TestClass.test_001  # Run one test method"
+    echo "  $0 --test mymodule test_unit.py:TestClass           # Run one test class"
+    echo "  $0 --test mymodule test_unit.py                     # Run one test file"
+    echo "  $0 --test-js mymodule foo.test.js                   # Run one JS test file"
+    echo "  $0 --test mymodule test_unit.py:TestClass --agent   # Suppress wrapper output"
+    echo "  $0 --test mymodule test_unit.py:TestClass --upgrade # Upgrade module before targeted test"
+    echo "  $0 --test mymodule test_unit.py:TestClass --test-http-port 9096"
     exit 0
 }
 
@@ -121,14 +118,55 @@ COMMAND=""
 MODULE=""
 TEST=""
 FILE=""
+JS_FILE=""
 USE_LOGFILE=false
 AGENT_MODE=false
 CUSTOM_CONF=""
 UPGRADE_MODULES=false
 TEST_HTTP_PORT_ARG=""
 TEST_GEVENT_PORT_ARG=""
+APPROVED_NOTE=""
+RAW_ARGS=("$@")
 ODOO_TEST_ARGS=()
 TEST_PORT_LOCK_PATH=""
+BROAD_RUN_LOG="${ODOO_BROAD_RUN_LOG:-$HOME/.local/state/odoo-utils/broad-runs.log}"
+
+log_broad_run() {
+    local kind="$1"
+    mkdir -p "$(dirname "$BROAD_RUN_LOG")" 2>/dev/null || true
+    printf '%s user=%s cwd=%s db=%s tool=odoo-test kind="%s" approval="%s" args="%s"\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${USER:-unknown}" "$PWD" "${DB_NAME:-unknown}" \
+        "$kind" "$APPROVED_NOTE" "${RAW_ARGS[*]}" >> "$BROAD_RUN_LOG" 2>/dev/null || true
+}
+
+require_broad_approval() {
+    local kind="$1"
+    local hint="$2"
+    if [[ -n "$APPROVED_NOTE" && ${#APPROVED_NOTE} -ge 4 ]]; then
+        log_broad_run "$kind"
+        return 0
+    fi
+    echo "Error: Refused broad test run ($kind)." >&2
+    echo "Rule: Test only what changed (odoo/rules/AGENTS.md, \"Test and migration scope\")." >&2
+    echo "Use targeted syntax: $hint" >&2
+    echo "Ask Gerhard before running a whole-module or full test suite." >&2
+    exit 2
+}
+
+print_pending_migrations() {
+    local mod="$1"
+    local mig_dir="$ADDONS_PATH/$mod/migrations"
+    if [[ -d "$mig_dir" ]]; then
+        local scripts
+        scripts=$(find "$mig_dir" -type f -name "*.py" 2>/dev/null | sort)
+        if [[ -n "$scripts" ]]; then
+            local count
+            count=$(printf '%s\n' "$scripts" | wc -l | tr -d ' ')
+            echo "Migration preflight: $mod has $count migration script(s) under $mig_dir:" >&2
+            printf '%s\n' "$scripts" | sed 's/^/  - /' >&2
+        fi
+    fi
+}
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -177,6 +215,10 @@ while [[ $# -gt 0 ]]; do
             if [[ $# -gt 1 && ! "$2" =~ ^-- ]]; then
                 MODULE="$2"
                 shift 2
+                if [[ $# -gt 0 && ! "$1" =~ ^-- ]]; then
+                    JS_FILE="$1"
+                    shift
+                fi
             else
                 shift
             fi
@@ -184,6 +226,14 @@ while [[ $# -gt 0 ]]; do
         --test-js-all)
             COMMAND="test-js-all"
             shift
+            ;;
+        --approved)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --approved requires Gerhard's approval note" >&2
+                exit 2
+            fi
+            APPROVED_NOTE="$2"
+            shift 2
             ;;
         --log)
             USE_LOGFILE=true
@@ -540,7 +590,13 @@ case $COMMAND in
 
     test)
         if [[ -z "$MODULE" ]]; then
-            echo "Error: Module name required for --test"
+            echo "Error: Module name required for --test" >&2
+            exit 1
+        fi
+
+        MODULE_PATH="$ADDONS_PATH/$MODULE"
+        if [[ ! -d "$MODULE_PATH" ]]; then
+            echo "Error: Module directory not found: $MODULE_PATH" >&2
             exit 1
         fi
 
@@ -554,25 +610,46 @@ case $COMMAND in
                 FILE="${BASH_REMATCH[1]}.py"
                 CLASS="${BASH_REMATCH[2]}"
                 METHOD="${BASH_REMATCH[3]}"
+                TEST_FILE="$MODULE_PATH/tests/$FILE"
+                if [[ ! -f "$TEST_FILE" ]]; then
+                    echo "Error: Test file not found: tests/$FILE" >&2
+                    exit 1
+                fi
+                if ! grep -Eq "^class[[:space:]]+${CLASS}\b" "$TEST_FILE"; then
+                    echo "Error: Test class '$CLASS' not found in tests/$FILE" >&2
+                    exit 1
+                fi
+                if ! grep -Eq "^[[:space:]]+def[[:space:]]+${METHOD}\b" "$MODULE_PATH/tests/"*.py 2>/dev/null; then
+                    echo "Error: Test method '$METHOD' not found in $MODULE/tests/" >&2
+                    exit 1
+                fi
                 TEST_TAG="/${MODULE}:${CLASS}.${METHOD}"
             elif [[ "$TEST" =~ ^([^:]+)\.py:([^:]+)$ ]]; then
                 FILE="${BASH_REMATCH[1]}.py"
                 CLASS="${BASH_REMATCH[2]}"
+                TEST_FILE="$MODULE_PATH/tests/$FILE"
+                if [[ ! -f "$TEST_FILE" ]]; then
+                    echo "Error: Test file not found: tests/$FILE" >&2
+                    exit 1
+                fi
+                if ! grep -Eq "^class[[:space:]]+${CLASS}\b" "$TEST_FILE"; then
+                    echo "Error: Test class '$CLASS' not found in tests/$FILE" >&2
+                    exit 1
+                fi
                 TEST_TAG="/${MODULE}:${CLASS}"
             elif [[ "$TEST" =~ ^([^:]+)\.py$ ]]; then
                 FILE="$TEST"
-                MODULE_PATH="$ADDONS_PATH/$MODULE"
                 TEST_FILE="$MODULE_PATH/tests/$FILE"
 
                 if [[ ! -f "$TEST_FILE" ]]; then
-                    echo "Error: Test file not found: tests/$FILE"
+                    echo "Error: Test file not found: tests/$FILE" >&2
                     exit 1
                 fi
 
                 CLASSES=$(grep -E "^class.*Test" "$TEST_FILE" | sed -E 's/class +([A-Za-z0-9_]+).*/\1/')
 
                 if [[ -z "$CLASSES" ]]; then
-                    echo "Error: No test classes found in tests/$FILE"
+                    echo "Error: No test classes found in tests/$FILE" >&2
                     exit 1
                 fi
 
@@ -587,23 +664,43 @@ case $COMMAND in
             elif [[ "$TEST" =~ ^([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)$ ]]; then
                 CLASS="${BASH_REMATCH[1]}"
                 METHOD="${BASH_REMATCH[2]}"
+                if ! grep -Eq "^class[[:space:]]+${CLASS}\b" "$MODULE_PATH/tests/"*.py 2>/dev/null; then
+                    echo "Error: Test class '$CLASS' not found in $MODULE/tests/" >&2
+                    exit 1
+                fi
+                if ! grep -Eq "^[[:space:]]+def[[:space:]]+${METHOD}\b" "$MODULE_PATH/tests/"*.py 2>/dev/null; then
+                    echo "Error: Test method '$METHOD' not found in $MODULE/tests/" >&2
+                    exit 1
+                fi
                 TEST_TAG="/${MODULE}:${CLASS}.${METHOD}"
+            elif [[ "$TEST" =~ ^([A-Za-z0-9_]+)$ ]]; then
+                CLASS="${BASH_REMATCH[1]}"
+                if ! grep -Eq "^class[[:space:]]+${CLASS}\b" "$MODULE_PATH/tests/"*.py 2>/dev/null; then
+                    echo "Error: Test class '$CLASS' not found in $MODULE/tests/" >&2
+                    exit 1
+                fi
+                TEST_TAG="/${MODULE}:${CLASS}"
             else
-                TEST_TAG="/${MODULE}:${TEST}"
+                echo "Error: Unrecognized test selector '$TEST'. Use file.py, file.py:Class, or file.py:Class.test_method." >&2
+                exit 1
             fi
 
             UPGRADE_ARGS=()
             if [[ "$UPGRADE_MODULES" == "true" ]]; then
+                print_pending_migrations "$MODULE"
                 UPGRADE_ARGS=(-u "$MODULE")
             fi
             run_odoo_test -d "$DB_NAME" "${ADDONS_ARGS[@]}" "${UPGRADE_ARGS[@]}" --test-enable --test-tags="$TEST_TAG" --stop-after-init
         else
+            require_broad_approval "whole-module Python test suite: $MODULE" \
+                "odoo-test --list-tests $MODULE && odoo-test --test $MODULE <file.py:Class.test_method>"
             if [[ "$AGENT_MODE" != "true" ]]; then
                 echo "Running all tests for module: $MODULE"
                 echo "================================================================================"
             fi
             UPGRADE_ARGS=()
             if [[ "$UPGRADE_MODULES" == "true" ]]; then
+                print_pending_migrations "$MODULE"
                 UPGRADE_ARGS=(-u "$MODULE")
             fi
             run_odoo_test -d "$DB_NAME" "${ADDONS_ARGS[@]}" "${UPGRADE_ARGS[@]}" --test-enable --test-tags="/${MODULE}" --stop-after-init
@@ -611,6 +708,8 @@ case $COMMAND in
         ;;
 
     testall)
+        require_broad_approval "all-module Python test suite: --testall" \
+            "odoo-test --test <module> <file.py:Class.test_method>"
         if [[ "$AGENT_MODE" != "true" ]]; then
             echo "Running all tests for all modules"
             echo "Modules: $ALL_MODULES"
@@ -620,36 +719,65 @@ case $COMMAND in
         ALL_TAGS=$(echo "$ALL_MODULES" | tr ' ' '\n' | sed 's|^|/|' | tr '\n' ',' | sed 's/,$//')
         UPGRADE_ARGS=()
         if [[ "$UPGRADE_MODULES" == "true" ]]; then
+            for mod in $ALL_MODULES; do
+                print_pending_migrations "$mod"
+            done
             UPGRADE_ARGS=(-u "$ALL_MODULES_LIST")
         fi
         run_odoo_test -d "$DB_NAME" "${ADDONS_ARGS[@]}" "${UPGRADE_ARGS[@]}" --test-enable --test-tags="$ALL_TAGS" --stop-after-init
         ;;
 
     test-js)
-        # Check for websocket-client needed by JS HOOT tests
-        if ! "$PYTHON_PATH"/python -c "import websocket" 2>/dev/null; then
-            echo "Error: websocket-client not installed. JS HOOT tests cannot run."
-            echo "Run: odoo-init  (or: pip install websocket-client)"
-            exit 1
-        fi
-
-        if [[ -n "$MODULE" ]]; then
+        if [[ -n "$MODULE" && -n "$JS_FILE" ]]; then
+            JS_REL="$JS_FILE"
+            if [[ "$JS_REL" != *.test.js ]]; then
+                echo "Error: Targeted JS test file must end in .test.js (got '$JS_FILE')." >&2
+                exit 1
+            fi
+            JS_FULL="$ADDONS_PATH/$MODULE/static/tests/$JS_REL"
+            if [[ ! -f "$JS_FULL" ]]; then
+                echo "Error: JS test file not found: $JS_FULL" >&2
+                exit 1
+            fi
+            if ! "$PYTHON_PATH"/python -c "import websocket" 2>/dev/null; then
+                echo "Error: websocket-client not installed. JS HOOT tests cannot run." >&2
+                echo "Run: odoo-init  (or: pip install websocket-client)" >&2
+                exit 1
+            fi
+            HOOT_FILTER=$(file_to_hoot_path "${MODULE}/static/tests/${JS_REL}")
+            if [[ "$AGENT_MODE" != "true" ]]; then
+                echo "Running JS unit test $JS_REL in module: $MODULE ($HOOT_FILTER)"
+                echo "================================================================================"
+            fi
+            TAG="-at_install,web:WebSuite.test_unit_desktop[${HOOT_FILTER}]"
+            run_odoo_test -d "$DB_NAME" "${ADDONS_ARGS[@]}" --test-enable --test-tags="$TAG" --stop-after-init
+        elif [[ -n "$MODULE" ]]; then
+            require_broad_approval "whole-module JS test suite: $MODULE" \
+                "odoo-test --test-js $MODULE <file.test.js>"
+            if ! "$PYTHON_PATH"/python -c "import websocket" 2>/dev/null; then
+                echo "Error: websocket-client not installed. JS HOOT tests cannot run." >&2
+                echo "Run: odoo-init  (or: pip install websocket-client)" >&2
+                exit 1
+            fi
             if [[ "$AGENT_MODE" != "true" ]]; then
                 echo "Running JS unit tests for module: $MODULE"
                 echo "================================================================================"
             fi
             HOOT_FILTER=$(build_hoot_filter_for_module "$MODULE")
             if [[ -z "$HOOT_FILTER" ]]; then
-                if [[ "$AGENT_MODE" != "true" ]]; then
-                    echo "Warning: No .test.js files found in $MODULE/static/tests/"
-                    echo "Falling back to full desktop suite."
-                fi
-                TAG="-at_install,web:WebSuite.test_unit_desktop"
-            else
-                TAG="-at_install,web:WebSuite.test_unit_desktop[${HOOT_FILTER}]"
+                echo "Error: No .test.js files found in $ADDONS_PATH/$MODULE/static/tests/. Refusing to fall back to the full desktop JS suite." >&2
+                exit 1
             fi
+            TAG="-at_install,web:WebSuite.test_unit_desktop[${HOOT_FILTER}]"
             run_odoo_test -d "$DB_NAME" "${ADDONS_ARGS[@]}" --test-enable --test-tags="$TAG" --stop-after-init
         else
+            require_broad_approval "all-project JS test suite: --test-js" \
+                "odoo-test --test-js <module> <file.test.js>"
+            if ! "$PYTHON_PATH"/python -c "import websocket" 2>/dev/null; then
+                echo "Error: websocket-client not installed. JS HOOT tests cannot run." >&2
+                echo "Run: odoo-init  (or: pip install websocket-client)" >&2
+                exit 1
+            fi
             if [[ "$AGENT_MODE" != "true" ]]; then
                 echo "Running JS unit tests for all project modules"
                 echo "================================================================================"
@@ -666,18 +794,17 @@ case $COMMAND in
                 fi
             done
             if [[ -z "$ALL_FILTER" ]]; then
-                if [[ "$AGENT_MODE" != "true" ]]; then
-                    echo "Warning: No .test.js files found in any project module."
-                fi
-                TAG="-at_install,web:WebSuite.test_unit_desktop"
-            else
-                TAG="-at_install,web:WebSuite.test_unit_desktop[${ALL_FILTER}]"
+                echo "Error: No .test.js files found in any project module under $ADDONS_PATH. Refusing to fall back to the full desktop JS suite." >&2
+                exit 1
             fi
+            TAG="-at_install,web:WebSuite.test_unit_desktop[${ALL_FILTER}]"
             run_odoo_test -d "$DB_NAME" "${ADDONS_ARGS[@]}" --test-enable --test-tags="$TAG" --stop-after-init
         fi
         ;;
 
     test-js-all)
+        require_broad_approval "full desktop JS test suite: --test-js-all" \
+            "odoo-test --test-js <module> <file.test.js>"
         if [[ "$AGENT_MODE" != "true" ]]; then
             echo "Running JS unit tests for all modules"
             echo "Modules: $ALL_MODULES"

@@ -114,7 +114,8 @@ A target not in `config.toml` is asked from the access service (`direct/README.m
 
 ```bash
 odoo-run
-odoo-test --test MODULE
+odoo-test --list-tests MODULE
+odoo-test --test MODULE file.py:Class.test_method
 odoo-install --update MODULE
 odoo-fresh
 odoo-sync --module MODULE
